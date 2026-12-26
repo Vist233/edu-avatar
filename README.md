@@ -26,21 +26,21 @@
    └── 实时双管线打断对接（configs/open_avatar_chat_edu.yaml → OpenAvatarChat）
 ```
 
-## 快速启动网页版（本地即用）
+## 快速启动网页版（本机开箱即用，支持远程暴露端口）
 
-1. （可选）先起免 Key 免费端点 [Vist233/nokey](https://github.com/Vist233/nokey)：
 ```bash
-npx github:Vist233/nokey
+cd edu-avatar
+./start.sh                    # 本机启动：http://127.0.0.1:8090
+./start.sh --with-nokey       # 同时启动 Vist233/nokey 免 Key 免费端点 (:4141)
+./start.sh --host 0.0.0.0     # 绑定全网卡，供局域网/远程浏览器直接访问
+./start.sh --share            # 自动通过 cloudflared 暴露公网 HTTPS 浏览器入口
 ```
 未启动 `nokey` 时会自动回退到 `DEEPSEEK_API_KEY`（默认硬上限 `$1.00`）；无 Key 时降级离线标准题库。
 
-2. 启动 `edu-avatar` 服务（含网页版 + OpenAI 兼容接口 + `tiny-zh-tts`）：
-```bash
-PYTHONPATH=src python3 -m edu_qa.server --host 127.0.0.1 --port 8090
-```
-浏览器打开 `http://127.0.0.1:8090/` 即可直接使用：
+浏览器打开后即可直接使用：
 - 点击或输入任意面试/技术问题，切换 **简短 / 标准 / 详细** 长度；
-- 点击 **打断 / 停止播报** 可随时中止语音与口型；
+- 点击 **打断 / 停止** 可随时中止语音与视频；
+- 点击 **替换真实背景** 可上传任意实拍背景；
 - 切换到 **模拟回答与评分反馈** 标签页提交自己的回答，获取大厂考点打分与语音点评。
 
 ## 批量合成问答音频与口型视频
