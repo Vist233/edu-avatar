@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Heavy assets & upstream clones
+models/
+checkpoints/
+weights/
+third_party/
+*.onnx
+*.pt
+*.pth
+*.safetensors
+*.bin
+*.ckpt
+
+# Local runtime logs & OS files
+.DS_Store
+logs/
+tmp/
+.env
