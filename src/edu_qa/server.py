@@ -766,10 +766,11 @@ def build_handler(
                     )
                     if status != 200:
                         raise RuntimeError(f"GPU worker returned HTTP {status}")
-                    render_fps = hdrs.get("X-Render-FPS", "")
-                    render_ms = hdrs.get("X-Render-Ms", "")
-                    render_engine = hdrs.get("X-Engine", "")
-                    lipsync_real = hdrs.get("X-LipSync-Real", "false")
+                    hdrs_l = {k.lower(): v for k, v in hdrs.items()}
+                    render_fps = hdrs_l.get("x-render-fps", "")
+                    render_ms = hdrs_l.get("x-render-ms", "")
+                    render_engine = hdrs_l.get("x-engine", "")
+                    lipsync_real = hdrs_l.get("x-lipsync-real", "false")
                 except Exception as exc:
                     self._send_json(502, {"error": "remote_lipsync_failed", "detail": str(exc)})
                     return

@@ -1300,7 +1300,7 @@
 
     async function loadBank() {
       try {
-        const data = await fetch(`${apiBase}/v1/bank`).then((r) => r.json());
+        const data = await fetch(`${apiBase}/v1/questions`).then((r) => r.json());
         const list = document.getElementById("bankList");
         const sel = document.getElementById("fbQuestionSelect");
         list.replaceChildren();
