@@ -63,4 +63,12 @@ python3 scripts/generate_qa_pack.py --count 5 --length short --max-budget-usd 1.
 
 ```bash
 python3 -m unittest discover -s tests -v
+python3 scripts/e2e_verify.py
 ```
+
+## 文档导航
+
+- [交接规划、验收标准与 SubAgent 审核门禁](docs/handoff-and-roadmap.md)
+- [场景拆解、硬指标 SLA 与真实延迟实测矩阵](docs/metrics-and-test-spec.md)
+- [统一系统架构与四模式设计](docs/system-architecture.md)
+- [开源双管线语音与嘴型合成选型对比](docs/architecture-comparison.md)
