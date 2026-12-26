@@ -33,7 +33,7 @@ def composite_frame(
         fg_mask = a[:, :, 0] > 0.5
         if np.any(fg_mask):
             fg_mean = fg[fg_mask].mean(axis=0)
-            bg_mean = bg.mean(axis=0)
+            bg_mean = bg.mean(axis=(0, 1))
             shift = (bg_mean - fg_mean) * 0.15
             fg = np.clip(fg + shift[None, None, :], 0.0, 255.0)
 
