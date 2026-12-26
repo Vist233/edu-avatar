@@ -110,6 +110,37 @@ class _KeepAliveGPUClient:
             self._conn.timeout = timeout
         return self._conn
 
+    def get(self, path: str, timeout: float = 30.0) -> tuple[int, dict[str, str], bytes]:
+        has_proxy = bool(os.environ.get("https_proxy") or os.environ.get("HTTPS_PROXY") or os.environ.get("all_proxy") or os.environ.get("ALL_PROXY"))
+        if not self.is_local and has_proxy:
+            with urllib.request.urlopen(f"{self.base_url}{path}", timeout=timeout) as resp:
+                return resp.status, dict(resp.headers.items()), resp.read()
+        with self._lock:
+            for attempt in range(2):
+                try:
+                    conn = self._get_conn(timeout)
+                    conn.request("GET", path, headers={"Connection": "keep-alive"})
+                    resp = conn.getresponse()
+                    body = resp.read()
+                    hdrs = dict(resp.getheaders())
+                    if resp.will_close:
+                        try:
+                            conn.close()
+                        except Exception:
+                            pass
+                        self._conn = None
+                    return resp.status, hdrs, body
+                except Exception:
+                    if self._conn is not None:
+                        try:
+                            self._conn.close()
+                        except Exception:
+                            pass
+                        self._conn = None
+                    if attempt == 1:
+                        raise
+            raise RuntimeError("GPU worker GET failed")
+
     def post(self, path: str, data: bytes, headers: dict[str, str], timeout: float = 60.0) -> tuple[int, dict[str, str], bytes]:
         # If non-local and proxy env is configured, fall back to urllib so system proxy works seamlessly
         has_proxy = bool(os.environ.get("https_proxy") or os.environ.get("HTTPS_PROXY") or os.environ.get("all_proxy") or os.environ.get("ALL_PROXY"))
@@ -302,6 +333,26 @@ def build_handler(
 
         def do_GET(self) -> None:  # noqa: N802
             req_path = self._req_path()
+            if req_path == "/v1/gpu_idle_video":
+                if gpu_client is None:
+                    self._send_json(404, {"error": "remote_lipsync_not_configured"})
+                    return
+                try:
+                    status, _, mp4_bytes = gpu_client.get("/idle_video", timeout=30.0)
+                    if status != 200:
+                        raise RuntimeError(f"GPU worker returned HTTP {status}")
+                except Exception as exc:
+                    self._send_json(502, {"error": "gpu_idle_video_failed", "detail": str(exc)})
+                    return
+                self.send_response(200)
+                self._send_cors()
+                self.send_header("Content-Type", "video/mp4")
+                self.send_header("Content-Length", str(len(mp4_bytes)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(mp4_bytes)
+                return
+
             if req_path == "/v1/profile":
                 self._send_json(200, _public_profile(_read_profile()))
                 return

@@ -447,7 +447,20 @@ class Wav2LipFP16Engine:
                     idx = (start + offset) % n_idle
                     y1, y2, x1, x2 = self.coords[idx]
                     fr = idle_frames[idx].copy()
-                    fr[y1:y2, x1:x2] = cv2.resize(p_face, (x2 - x1, y2 - y1))
+                    fh, fw = y2 - y1, x2 - x1
+                    resized_face = cv2.resize(p_face, (fw, fh))
+                    # Soft elliptical feather mask inside face box to eliminate rectangular edge seams
+                    mask = np.zeros((fh, fw), dtype=np.float32)
+                    cv2.ellipse(
+                        mask,
+                        (fw // 2, int(fh * 0.56)),
+                        (max(1, int(fw * 0.44)), max(1, int(fh * 0.40))),
+                        0, 0, 360, 1.0, -1,
+                    )
+                    mask = cv2.GaussianBlur(mask, (15, 15), 0)[..., None]
+                    roi = fr[y1:y2, x1:x2].astype(np.float32)
+                    blended = resized_face.astype(np.float32) * mask + roi * (1.0 - mask)
+                    fr[y1:y2, x1:x2] = np.clip(blended, 0, 255).astype(np.uint8)
                     out_frames.append(fr)
 
         if self.device.type == "cuda":
@@ -456,7 +469,14 @@ class Wav2LipFP16Engine:
         return out_frames, infer_ms
 
 
-def build_worker_handler(render_fn, status_fn, set_bg_fn, set_avatar_fn=None, max_concurrent_renders: int = 1):
+def build_worker_handler(
+    render_fn,
+    status_fn,
+    set_bg_fn,
+    set_avatar_fn=None,
+    idle_video_fn=None,
+    max_concurrent_renders: int = 1,
+):
     render_sem = threading.Semaphore(max(1, max_concurrent_renders))
 
     class WorkerHandler(BaseHTTPRequestHandler):
@@ -481,6 +501,19 @@ def build_worker_handler(render_fn, status_fn, set_bg_fn, set_avatar_fn=None, ma
             path = urllib.parse.urlsplit(self.path).path
             if path == "/health":
                 self._send_json(200, status_fn())
+                return
+            if path == "/idle_video" and idle_video_fn is not None:
+                try:
+                    mp4_bytes = idle_video_fn()
+                except Exception as exc:
+                    self._send_json(500, {"error": "idle_video_failed", "detail": str(exc)})
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "video/mp4")
+                self.send_header("Content-Length", str(len(mp4_bytes)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(mp4_bytes)
                 return
             self._send_json(404, {"error": "not_found"})
 
@@ -630,17 +663,20 @@ def main() -> None:
     precompute_ms = 0.0
     frames_lock = threading.Lock()
     active_idle_frames = list(frames)
+    cached_idle_mp4: bytes | None = None
     current_bg_path: Path | None = Path(args.bg_image) if args.bg_image else None
 
     def _refresh_composited_idle() -> None:
-        nonlocal active_idle_frames
+        nonlocal active_idle_frames, cached_idle_mp4
         if compositor.bg_bgr is not None and compositor.alphas:
             comp, _ = compositor.apply_to_frames(frames)
             with frames_lock:
                 active_idle_frames = comp
+                cached_idle_mp4 = None
         else:
             with frames_lock:
                 active_idle_frames = list(frames)
+                cached_idle_mp4 = None
 
     def _set_background_and_refresh(bg_path: Path) -> None:
         nonlocal current_bg_path
@@ -745,9 +781,32 @@ def main() -> None:
             "lipsync_real": lipsync_real,
         }
 
+    def _get_idle_video() -> bytes:
+        nonlocal cached_idle_mp4
+        with frames_lock:
+            if cached_idle_mp4 is not None:
+                return cached_idle_mp4
+            base = list(active_idle_frames[:75])
+        sil_buf = io.BytesIO()
+        with wave.open(sil_buf, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(16000)
+            wf.writeframes(b"\x00\x00" * int(16000 * len(base) / 25.0))
+        mp4 = encode_frames_with_wav(base, sil_buf.getvalue(), fps=25, encoder_args=encoder_args)
+        with frames_lock:
+            cached_idle_mp4 = mp4
+        return mp4
+
     server = ThreadingHTTPServer(
         (args.host, args.port),
-        build_worker_handler(_render, _status, _set_background_and_refresh, set_avatar_fn=_set_avatar_and_refresh),
+        build_worker_handler(
+            _render,
+            _status,
+            _set_background_and_refresh,
+            set_avatar_fn=_set_avatar_and_refresh,
+            idle_video_fn=_get_idle_video,
+        ),
     )
     print(f"realtime_gpu_worker listening on http://{args.host}:{args.port} ({_status()})", flush=True)
     try:

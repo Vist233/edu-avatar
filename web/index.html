@@ -837,6 +837,7 @@
     let activeProfile = { avatar_url: "/assets/real_interviewer.jpg", avatar_is_video: false };
     let asrAvailable = false;
     let remoteLipsyncConnected = false;
+    let idleVideoVersion = 1;
 
     // Single-shot recording state
     let mediaRecorder = null;
@@ -913,6 +914,18 @@
     }
 
     function restoreIdleVisual() {
+      if (remoteLipsyncConnected) {
+        imgEl.classList.add("hidden");
+        videoEl.classList.remove("hidden");
+        const gpuIdleUrl = `${apiBase}/v1/gpu_idle_video?v=${idleVideoVersion}`;
+        if (videoEl.src !== gpuIdleUrl) {
+          videoEl.src = gpuIdleUrl;
+        }
+        videoEl.muted = true;
+        videoEl.loop = true;
+        videoEl.play().catch(() => {});
+        return;
+      }
       const safeAvatar = safeSameOriginMediaPath(activeProfile.avatar_url) || "/assets/real_interviewer.jpg";
       if (activeProfile.avatar_is_video) {
         imgEl.classList.add("hidden");
@@ -1284,8 +1297,12 @@
     async function refreshHealth() {
       try {
         const h = await fetch(`${apiBase}/health`).then((r) => r.json());
+        const prevRemote = remoteLipsyncConnected;
         asrAvailable = Boolean(h.asr_available);
         remoteLipsyncConnected = Boolean(h.remote_lipsync_connected);
+        if (remoteLipsyncConnected && !prevRemote && !isSystemSpeakingOrThinking()) {
+          restoreIdleVisual();
+        }
         const rem = Math.max(0, (h.deepseek_budget_usd || 1) - (h.deepseek_spent_usd || 0)).toFixed(3);
         budgetPill.textContent = `余额 $${rem}`;
         studioStatusText.textContent =
@@ -1305,7 +1322,7 @@
         const sel = document.getElementById("fbQuestionSelect");
         list.replaceChildren();
         sel.replaceChildren();
-        (data.items || []).forEach((item) => {
+        (data.questions || data.items || []).forEach((item) => {
           const btn = document.createElement("button");
           btn.type = "button";
           btn.className = "bank-item";
@@ -1675,11 +1692,12 @@
     };
 
     // Profile, Preset Backgrounds, Custom Background & Avatar Onboarding (Synced to GPU)
-    function applyProfile(prof) {
+    function applyProfile(prof, bumpIdle = false) {
       if (!prof) return;
       activeProfile = prof;
+      if (bumpIdle) idleVideoVersion += 1;
       restoreIdleVisual();
-      const safeBg = safeSameOriginMediaPath(prof.background_url);
+      const safeBg = !remoteLipsyncConnected ? safeSameOriginMediaPath(prof.background_url) : null;
       if (safeBg) {
         stageEl.style.backgroundImage = `url(${JSON.stringify(safeBg)})`;
         stageEl.style.backgroundSize = "cover";
@@ -1706,7 +1724,7 @@
           });
           const res = await resp.json();
           if (resp.ok && res.profile) {
-            applyProfile(res.profile);
+            applyProfile(res.profile, true);
             sceneSyncHint.textContent = res.gpu_synced
               ? `已切换「${res.name}」并同步 GPU 真人口型`
               : `已切换「${res.name}」`;
