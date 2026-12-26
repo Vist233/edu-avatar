@@ -1,0 +1,149 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+RUN_DIR="${1:?Usage: drive <RUN_DIR>}"
+REPO_ROOT="$(cd "$(dirname "$0")/../../../.." && pwd)"
+PYTHON_BIN="${PYTHON_BIN:-$HOME/.pyenv/versions/Agent/bin/python}"
+if [[ ! -x "$PYTHON_BIN" ]]; then
+  PYTHON_BIN="$(command -v python3)"
+fi
+
+PYTHONPATH="$REPO_ROOT/src" "$PYTHON_BIN" - "$RUN_DIR" "$REPO_ROOT" <<'PY'
+import json, pathlib, subprocess, sys, tempfile, time, urllib.error, urllib.request
+from playwright.sync_api import sync_playwright
+from edu_qa.tts import TinyZhTTSAdapter
+
+run_dir = pathlib.Path(sys.argv[1])
+repo_root = pathlib.Path(sys.argv[2])
+ev_dir = run_dir / "evidence"
+ev_dir.mkdir(parents=True, exist_ok=True)
+state = json.loads((run_dir / "state.json").read_text(encoding="utf-8"))
+base = state["base_url"]
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+summary = {}
+
+# 1. qa-streaming
+lens = {}
+for l in ("short", "medium", "detailed"):
+    req = urllib.request.Request(
+        f"{base}/v1/chat/completions",
+        data=json.dumps({"model": f"edu-qa-{l}", "length": l, "messages": [{"role": "user", "content": "什么是 MCP 协议？"}]}).encode(),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with opener.open(req, timeout=10) as r:
+        body = json.loads(r.read().decode("utf-8"))
+    ans = body["choices"][0]["message"]["content"]
+    assert "**" not in ans and "##" not in ans
+    lens[l] = len(ans)
+assert lens["short"] < lens["detailed"]
+
+sse_req = urllib.request.Request(
+    f"{base}/v1/chat/completions",
+    data=json.dumps({"model": "edu-qa-short", "stream": True, "messages": [{"role": "user", "content": "ReAct 框架落地有哪些痛点？"}]}).encode(),
+    headers={"Content-Type": "application/json"},
+    method="POST",
+)
+with opener.open(sse_req, timeout=10) as r:
+    sse_raw = r.read().decode("utf-8")
+assert "data: [DONE]" in sse_raw and "chat.completion.chunk" in sse_raw
+(ev_dir / "qa_streaming.json").write_text(json.dumps({"length_chars": lens, "sse_ok": True}, indent=2), encoding="utf-8")
+summary["qa-streaming"] = "PROVED"
+
+# 2. asr-voice (WAV + WebM + .m3u8 rejection)
+tts = TinyZhTTSAdapter()
+asr_ev = {}
+if tts.is_available():
+    wav = tts.synthesize("请介绍一下大模型中的注意力机制").wav_bytes
+    t0 = time.perf_counter()
+    req = urllib.request.Request(f"{base}/v1/asr", data=wav, headers={"Content-Type": "audio/wav", "X-Filename": "q.wav"}, method="POST")
+    with opener.open(req, timeout=15) as r:
+        asr_wav = json.loads(r.read().decode("utf-8"))
+    asr_ev["wav"] = {**asr_wav, "http_ms": round((time.perf_counter() - t0) * 1000, 1)}
+    assert "注意力" in asr_wav["text"]
+
+    with tempfile.TemporaryDirectory() as tmpd:
+        w_in, w_out = pathlib.Path(tmpd) / "a.wav", pathlib.Path(tmpd) / "a.webm"
+        w_in.write_bytes(wav)
+        subprocess.run(["ffmpeg", "-y", "-i", str(w_in), "-c:a", "libopus", str(w_out)], check=True, capture_output=True)
+        t1 = time.perf_counter()
+        wreq = urllib.request.Request(f"{base}/v1/asr", data=w_out.read_bytes(), headers={"Content-Type": "audio/webm", "X-Filename": "mic.webm"}, method="POST")
+        with opener.open(wreq, timeout=15) as r:
+            asr_webm = json.loads(r.read().decode("utf-8"))
+        asr_ev["webm"] = {**asr_webm, "http_ms": round((time.perf_counter() - t1) * 1000, 1)}
+        assert "注意力" in asr_webm["text"]
+
+bad_req = urllib.request.Request(f"{base}/v1/asr", data=b"#EXTM3U", headers={"X-Filename": "evil.m3u8"}, method="POST")
+try:
+    opener.open(bad_req, timeout=5)
+    raise AssertionError("Expected 400 for .m3u8")
+except urllib.error.HTTPError as e:
+    assert e.code == 400
+    asr_ev["m3u8_rejected"] = True
+(ev_dir / "asr_voice.json").write_text(json.dumps(asr_ev, ensure_ascii=False, indent=2), encoding="utf-8")
+summary["asr-voice"] = "PROVED"
+
+# 3. feedback-rubric
+fb_req = urllib.request.Request(
+    f"{base}/v1/feedback",
+    data=json.dumps({"item_id": "agent-01", "learner_answer": "ChatBot 是开环文本生成，Agent 是闭环决策系统，可根据工具反馈动态调整路径。"}).encode(),
+    headers={"Content-Type": "application/json"},
+    method="POST",
+)
+with opener.open(fb_req, timeout=10) as r:
+    fb = json.loads(r.read().decode("utf-8"))
+assert fb["score"] >= 0.5 and fb["feedback_text"]
+(ev_dir / "feedback_rubric.json").write_text(json.dumps(fb, ensure_ascii=False, indent=2), encoding="utf-8")
+summary["feedback-rubric"] = "PROVED"
+
+# 4. avatar-onboarding
+photo = repo_root / "assets" / "real_interviewer.jpg"
+assert photo.is_file()
+onb_req = urllib.request.Request(f"{base}/v1/avatar/onboard", data=photo.read_bytes(), headers={"X-Filename": "interviewer.jpg"}, method="POST")
+with opener.open(onb_req, timeout=20) as r:
+    onb = json.loads(r.read().decode("utf-8"))
+assert onb["ok"] and "avatar_path" not in onb["profile"]
+with opener.open(f"{base}{onb['profile']['avatar_url']}", timeout=10) as r:
+    assert b"ftyp" in r.read(24)
+(ev_dir / "avatar_onboarding.json").write_text(json.dumps(onb["profile"], ensure_ascii=False, indent=2), encoding="utf-8")
+summary["avatar-onboarding"] = "PROVED"
+
+# 5. ui-interview-room (real Playwright desktop + mobile)
+console_errors, page_errors, failed_http = [], [], []
+with sync_playwright() as p:
+    browser = p.chromium.launch(headless=True)
+    try:
+        ctx = browser.new_context(viewport={"width": 1440, "height": 900})
+        page = ctx.new_page()
+        page.on("console", lambda m: console_errors.append(m.text) if m.type == "error" else None)
+        page.on("pageerror", lambda e: page_errors.append(str(e)))
+        page.on("response", lambda r: failed_http.append(f"{r.status} {r.url}") if r.status >= 400 else None)
+        page.goto(base, wait_until="networkidle")
+        page.wait_for_timeout(300)
+        page.screenshot(path=str(ev_dir / "ui_desktop_stage.png"))
+        page.click("#drawerToggleBtn")
+        page.wait_for_timeout(200)
+        page.fill("#questionInput", "什么是 MCP 协议？")
+        page.press("#questionInput", "Enter")
+        page.wait_for_function("() => document.getElementById('answerBox').textContent.includes('MCP')", timeout=10000)
+        page.screenshot(path=str(ev_dir / "ui_desktop_drawer.png"))
+        ctx.close()
+
+        mctx = browser.new_context(viewport={"width": 390, "height": 844})
+        mp = mctx.new_page()
+        mp.on("console", lambda m: console_errors.append(m.text) if m.type == "error" else None)
+        mp.on("pageerror", lambda e: page_errors.append(str(e)))
+        mp.on("response", lambda r: failed_http.append(f"{r.status} {r.url}") if r.status >= 400 else None)
+        mp.goto(base, wait_until="networkidle")
+        mp.wait_for_timeout(300)
+        assert mp.evaluate("() => document.documentElement.scrollWidth <= window.innerWidth")
+        mp.screenshot(path=str(ev_dir / "ui_mobile_stage.png"))
+        mctx.close()
+    finally:
+        browser.close()
+assert not console_errors and not page_errors and not failed_http, (console_errors, page_errors, failed_http)
+summary["ui-interview-room"] = "PROVED"
+
+(ev_dir / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+print(json.dumps({"run_dir": str(run_dir), "summary": summary}, indent=2))
+PY

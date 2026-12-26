@@ -6,8 +6,8 @@ from dataclasses import dataclass
 import io
 import os
 from pathlib import Path
-import struct
 import sys
+import threading
 import wave
 
 
@@ -46,6 +46,7 @@ class TinyZhTTSAdapter:
         self.models_dir = self.repo_dir / "models"
         self.threads = threads
         self._tts = None
+        self._load_lock = threading.Lock()
 
     def is_available(self) -> bool:
         return (self.models_dir / "decoder_int8.onnx").is_file() and (
@@ -55,33 +56,36 @@ class TinyZhTTSAdapter:
     def _ensure_loaded(self) -> None:
         if self._tts is not None:
             return
-        if not self.is_available():
-            raise FileNotFoundError(
-                f"tiny-zh-tts not found at {self.repo_dir}. "
-                "Set TINY_ZH_TTS_DIR or clone https://github.com/Vist233/tiny-zh-tts."
-            )
-        import importlib.util
-        import types
-
-        pkg_name = "_tiny_zh_tts_runtime"
-        if pkg_name not in sys.modules:
-            pkg = types.ModuleType(pkg_name)
-            pkg.__path__ = [str(self.repo_dir / "tiny_zh_tts")]
-            sys.modules[pkg_name] = pkg
-
-            for sub in ("frontend", "infer"):
-                mod_name = f"{pkg_name}.{sub}"
-                spec = importlib.util.spec_from_file_location(
-                    mod_name,
-                    self.repo_dir / "tiny_zh_tts" / f"{sub}.py",
+        with self._load_lock:
+            if self._tts is not None:
+                return
+            if not self.is_available():
+                raise FileNotFoundError(
+                    f"tiny-zh-tts not found at {self.repo_dir}. "
+                    "Set TINY_ZH_TTS_DIR or clone https://github.com/Vist233/tiny-zh-tts."
                 )
-                assert spec is not None and spec.loader is not None
-                mod = importlib.util.module_from_spec(spec)
-                sys.modules[mod_name] = mod
-                spec.loader.exec_module(mod)
+            import importlib.util
+            import types
 
-        infer_mod = sys.modules[f"{pkg_name}.infer"]
-        self._tts = infer_mod.TinyZhTTSOnnx(str(self.models_dir), use_int8=True, threads=self.threads)
+            pkg_name = "_tiny_zh_tts_runtime"
+            if f"{pkg_name}.infer" not in sys.modules:
+                pkg = types.ModuleType(pkg_name)
+                pkg.__path__ = [str(self.repo_dir / "tiny_zh_tts")]
+                sys.modules[pkg_name] = pkg
+
+                for sub in ("frontend", "infer"):
+                    mod_name = f"{pkg_name}.{sub}"
+                    spec = importlib.util.spec_from_file_location(
+                        mod_name,
+                        self.repo_dir / "tiny_zh_tts" / f"{sub}.py",
+                    )
+                    assert spec is not None and spec.loader is not None
+                    mod = importlib.util.module_from_spec(spec)
+                    sys.modules[mod_name] = mod
+                    spec.loader.exec_module(mod)
+
+            infer_mod = sys.modules[f"{pkg_name}.infer"]
+            self._tts = infer_mod.TinyZhTTSOnnx(str(self.models_dir), use_int8=True, threads=self.threads)
 
     def synthesize(self, text: str) -> TTSResult:
         self._ensure_loaded()

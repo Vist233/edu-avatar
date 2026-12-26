@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+RUN_DIR="${1:?Usage: cleanup <RUN_DIR>}"
+STATE="$RUN_DIR/state.json"
+if [[ -f "$STATE" ]]; then
+  PID="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["pid"])' "$STATE")"
+  if kill -0 "$PID" 2>/dev/null; then
+    kill "$PID" 2>/dev/null || true
+    sleep 0.3
+    kill -9 "$PID" 2>/dev/null || true
+  fi
+fi
+echo "Cleaned up PID; evidence preserved at $RUN_DIR/evidence"

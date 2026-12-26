@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+RUN_DIR="${1:?Usage: doctor <RUN_DIR>}"
+PYTHON_BIN="${PYTHON_BIN:-$HOME/.pyenv/versions/Agent/bin/python}"
+if [[ ! -x "$PYTHON_BIN" ]]; then
+  PYTHON_BIN="$(command -v python3)"
+fi
+
+"$PYTHON_BIN" - "$RUN_DIR" <<'PY'
+import json, os, sys, urllib.request
+run_dir = sys.argv[1]
+state = json.load(open(f"{run_dir}/state.json", encoding="utf-8"))
+os.kill(state["pid"], 0)
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+with opener.open(f"{state['base_url']}/health", timeout=5) as r:
+    health = json.loads(r.read().decode("utf-8"))
+assert health.get("status") == "ok", health
+assert health.get("items", 0) >= 10, health
+print(json.dumps({"doctor": "OK", "pid": state["pid"], "health": health}, ensure_ascii=False, indent=2))
+PY

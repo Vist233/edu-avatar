@@ -221,6 +221,365 @@ class TestEduQAEngine(unittest.TestCase):
             self.assertIn(b"ftyp", loop_file.read_bytes()[:24])
             self.assertEqual(len(mgr.list_assets()), 1)
 
+    def test_true_streaming_yields_first_sentence_before_completion(self) -> None:
+        """Step 2 failing-first: first sentence must be yielded before final tokens arrive."""
+        gate = threading.Event()
+
+        class SlowStreamClient(FallbackLLMClient):
+            def __init__(self) -> None:
+                super().__init__(enable_remote=True, deepseek_api_key="test-key")
+
+            def _iter_sse_deltas(self, base_url, api_key, model, messages, max_tokens, temperature):
+                if "4141" in base_url:
+                    raise OSError("nokey unavailable")
+                yield "**MCP** 是标准化工具协议。"
+                # Block here until caller proves it already received sentence 1
+                if not gate.wait(timeout=2.0):
+                    raise TimeoutError("caller did not receive first sentence before stream finished")
+                yield "第二句讲工程落地细节。"
+
+        eng = EduQAEngine.from_json(ROOT / "data" / "interview_bank.json", llm_client=SlowStreamClient())
+        stream = eng.answer_question_stream("什么是 MCP 协议？", length="short")
+        first = next(stream)
+        self.assertIn("MCP", first.text)
+        self.assertNotIn("**", first.text)
+        self.assertEqual(first.provider, "deepseek")
+        gate.set()
+        rest = list(stream)
+        self.assertGreaterEqual(len(rest), 1)
+        self.assertTrue(any("工程落地" in c.text for c in rest))
+
+    def test_concurrent_deepseek_budget_cap_never_overspends(self) -> None:
+        """Tier 2 concurrency invariant: parallel paid calls must never bypass max_budget_usd."""
+        barrier = threading.Barrier(4)
+
+        class ConcurrentPaidClient(FallbackLLMClient):
+            def __init__(self) -> None:
+                # Each call with max_tokens=1000 projects ~$0.00042; budget allows at most 2 calls
+                super().__init__(enable_remote=True, deepseek_api_key="test-key", max_budget_usd=0.001)
+                self.paid_calls = 0
+                self._c_lock = threading.Lock()
+
+            def _post_chat(self, base_url, api_key, model, messages, max_tokens, temperature):
+                import time
+
+                if "4141" in base_url:
+                    raise OSError("nokey down")
+                time.sleep(0.05)
+                with self._c_lock:
+                    self.paid_calls += 1
+                return {
+                    "model": model,
+                    "choices": [{"message": {"content": "ok"}}],
+                    "usage": {"prompt_tokens": 100, "completion_tokens": 1000},
+                }
+
+        client = ConcurrentPaidClient()
+        results: list[str] = []
+        res_lock = threading.Lock()
+
+        def worker() -> None:
+            barrier.wait()
+            try:
+                client.chat([{"role": "user", "content": "hi"}], max_tokens=1000)
+                with res_lock:
+                    results.append("ok")
+            except BudgetExceededError:
+                with res_lock:
+                    results.append("budget_exceeded")
+
+        threads = [threading.Thread(target=worker) for _ in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        self.assertLessEqual(client.paid_calls, 2)
+        self.assertLessEqual(client.spent_usd, 0.001 + 1e-9)
+        self.assertGreaterEqual(results.count("budget_exceeded"), 2)
+
+    def test_asr_module_and_http_endpoint(self) -> None:
+        """Step 2 failing-first: POST /v1/asr validates input and transcribes real WAV audio."""
+        import tempfile
+        import urllib.error
+        from edu_qa.asr import ASRAdapter
+
+        asr = ASRAdapter()
+        tts = TinyZhTTSAdapter()
+        with tempfile.TemporaryDirectory() as tmp_uploads:
+            server = ThreadingHTTPServer(
+                ("127.0.0.1", 0),
+                build_handler(self.engine, tts, uploads_dir=pathlib.Path(tmp_uploads), asr=asr),
+            )
+            port = server.server_address[1]
+            t = threading.Thread(target=server.serve_forever, daemon=True)
+            t.start()
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            try:
+                # Empty audio must return 400
+                empty_req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/v1/asr",
+                    data=b"",
+                    headers={"Content-Type": "audio/wav"},
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    opener.open(empty_req, timeout=5)
+                self.assertEqual(ctx.exception.code, 400)
+
+                if asr.is_available() and tts.is_available():
+                    sample = tts.synthesize("什么是内存缓存")
+                    req = urllib.request.Request(
+                        f"http://127.0.0.1:{port}/v1/asr",
+                        data=sample.wav_bytes,
+                        headers={"Content-Type": "audio/wav", "X-Filename": "q.wav"},
+                        method="POST",
+                    )
+                    with opener.open(req, timeout=15) as resp:
+                        out = json.loads(resp.read().decode("utf-8"))
+                    self.assertTrue(out["text"])
+                    self.assertLess(out["elapsed_ms"], 5000)
+
+                # Adversarial R2: reject disallowed audio extension like .m3u8
+                bad_ext_req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/v1/asr",
+                    data=b"#EXTM3U\nfile:///etc/passwd",
+                    headers={"Content-Type": "application/octet-stream", "X-Filename": "evil.m3u8"},
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx2:
+                    opener.open(bad_ext_req, timeout=5)
+                self.assertEqual(ctx2.exception.code, 400)
+
+                # Adversarial R1: invalid UTF-8 JSON returns 400 (no crash)
+                bad_utf8 = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/v1/chat/completions",
+                    data=b"\xff\xfe\xfd",
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx3:
+                    opener.open(bad_utf8, timeout=5)
+                self.assertEqual(ctx3.exception.code, 400)
+            finally:
+                server.shutdown()
+                server.server_close()
+
+    def test_stream_budget_settles_on_incomplete_read_and_unstarted_close(self) -> None:
+        """Adversarial R3 & R5: HTTPException and unstarted .close() must settle _reserved_usd to 0."""
+        import http.client
+
+        class IncompleteReadClient(FallbackLLMClient):
+            def __init__(self) -> None:
+                super().__init__(enable_remote=True, deepseek_api_key="test-key", max_budget_usd=0.01)
+
+            def _iter_sse_deltas(self, base_url, api_key, model, messages, max_tokens, temperature):
+                if "4141" in base_url:
+                    raise OSError("nokey down")
+                raise http.client.IncompleteRead(b"partial")
+                yield ""  # pragma: no cover
+
+        c1 = IncompleteReadClient()
+        res = c1.chat_stream([{"role": "user", "content": "hi"}], max_tokens=100)
+        self.assertIsNone(res)
+        self.assertAlmostEqual(c1._reserved_usd, 0.0, places=9)
+
+        closed_flag = {"closed": False}
+
+        class UnstartedStreamClient(FallbackLLMClient):
+            def __init__(self) -> None:
+                super().__init__(enable_remote=True, deepseek_api_key="test-key", max_budget_usd=0.01)
+
+            def _iter_sse_deltas(self, base_url, api_key, model, messages, max_tokens, temperature):
+                if "4141" in base_url:
+                    raise OSError("nokey down")
+                try:
+                    yield "first"
+                    yield "second"
+                finally:
+                    closed_flag["closed"] = True
+
+        c2 = UnstartedStreamClient()
+        pack = c2.chat_stream([{"role": "user", "content": "hi"}], max_tokens=100)
+        assert pack is not None
+        _, _, stream = pack
+        stream.close()  # close without ever calling next()
+        self.assertTrue(closed_flag["closed"])
+        self.assertAlmostEqual(c2._reserved_usd, 0.0, places=9)
+
+    def test_step4_cached_alpha_compositing_and_worker_http(self) -> None:
+        """Step 4: verify real compositor, WAV validation, ffmpeg error paths, and worker HTTP contracts."""
+        import importlib.util
+        import io
+        from pathlib import Path
+        import socket
+        import tempfile
+        import wave
+        import cv2
+        import numpy as np
+
+        spec = importlib.util.spec_from_file_location(
+            "realtime_gpu_worker", ROOT / "scripts" / "realtime_gpu_worker.py"
+        )
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        # 1. Foreground + background + color-match assertions (R5)
+        fg = np.full((16, 16, 3), 210, dtype=np.uint8)
+        bg = np.full((16, 16, 3), 30, dtype=np.uint8)
+        alpha = np.zeros((16, 16), dtype=np.float32)
+        alpha[:8, :] = 1.0
+        comp_exact = mod.composite_cached_alpha(fg, alpha, bg, match_color=False)
+        self.assertTrue(np.all(comp_exact[:8, :] == 210))
+        self.assertTrue(np.all(comp_exact[8:, :] == 30))
+        comp_match = mod.composite_cached_alpha(fg, alpha, bg, match_color=True)
+        self.assertEqual(comp_match.shape, (16, 16, 3))
+        self.assertTrue(np.all(comp_match[8:, :] == 30))
+        # Color matching shifts foreground slightly toward darker background (~188)
+        self.assertTrue(np.all((comp_match[:8, :] >= 180) & (comp_match[:8, :] <= 195)))
+
+        # 2. PreCachedRVMCompositor invariants & wrap-around (R3, R5)
+        comp_obj = mod.PreCachedRVMCompositor(device="cpu")
+        with tempfile.TemporaryDirectory() as tmpd:
+            bg_img_path = Path(tmpd) / "bg.jpg"
+            cv2.imwrite(str(bg_img_path), bg)
+            with self.assertRaises(RuntimeError):
+                comp_obj.set_background(bg_img_path)
+
+            # Populate cached alphas directly, verify no-bg passthrough then real background compositing
+            comp_obj.width, comp_obj.height = 16, 16
+            comp_obj.alphas = [alpha]
+            raw_out, ms_no_bg = comp_obj.apply_to_frames([fg, fg])
+            self.assertEqual(ms_no_bg, 0.0)
+            self.assertTrue(np.all(raw_out[0] == 210))
+
+            comp_obj.set_background(bg_img_path, blur_ksize=1)
+            blended, ms_bg = comp_obj.apply_to_frames([fg, fg, fg])
+            self.assertEqual(len(blended), 3)
+            self.assertGreaterEqual(ms_bg, 0.0)
+            self.assertTrue(np.all(blended[2][8:, :] <= 35))
+            self.assertTrue(np.all(blended[2][:8, :] >= 170))
+
+        # 3. WAV parser & ffmpeg encoding error handling (R1, R2)
+        with self.assertRaises(ValueError):
+            mod.parse_wav_duration_sec(b"not-a-wav")
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(16000)
+            wf.writeframes(b"\x00\x00" * 3200)  # 0.2s
+        valid_wav = buf.getvalue()
+        self.assertAlmostEqual(mod.parse_wav_duration_sec(valid_wav), 0.2, places=3)
+
+        with self.assertRaises(RuntimeError):
+            mod.encode_frames_with_wav([fg], b"corrupt-audio-bytes", fps=25)
+
+        # 4. Real WorkerHandler HTTP contracts: /health, /set_background (200/422), /render_chunk (200/422/500/truncated 400)
+        def _real_render(wav_bytes: bytes):
+            if wav_bytes == b"TRIGGER_500":
+                raise RuntimeError("synthetic gpu failure")
+            dur = mod.parse_wav_duration_sec(wav_bytes)
+            n = max(1, int(round(dur * 25)))
+            mp4 = mod.encode_frames_with_wav([fg] * n, wav_bytes, fps=25)
+            return mp4, {"fps": 25.0, "elapsed_ms": 50.0, "engine": "passthrough_rvm_only", "lipsync_real": False}
+
+        handler = mod.build_worker_handler(
+            render_fn=_real_render,
+            status_fn=lambda: {"status": "ok", "idle_frames": 1, "lipsync_real": False},
+            set_bg_fn=comp_obj.set_background,
+        )
+        server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        port = server.server_address[1]
+        t = threading.Thread(target=server.serve_forever, daemon=True)
+        t.start()
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        try:
+            with opener.open(f"http://127.0.0.1:{port}/health", timeout=5) as resp:
+                h = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(h["status"], "ok")
+                self.assertFalse(h["lipsync_real"])
+
+            # /render_chunk happy path with real ffmpeg encode
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/render_chunk",
+                data=valid_wav,
+                headers={"Content-Type": "audio/wav"},
+                method="POST",
+            )
+            with opener.open(req, timeout=15) as resp:
+                body = resp.read()
+                self.assertIn(b"ftyp", body)
+                self.assertEqual(resp.headers.get("X-Engine"), "passthrough_rvm_only")
+                self.assertEqual(resp.headers.get("X-LipSync-Real"), "false")
+
+            # /render_chunk invalid WAV -> 422
+            bad_req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/render_chunk",
+                data=b"not-a-wav",
+                headers={"Content-Type": "audio/wav"},
+                method="POST",
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx422:
+                opener.open(bad_req, timeout=5)
+            self.assertEqual(ctx422.exception.code, 422)
+
+            # /render_chunk internal error -> 500
+            err_req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/render_chunk",
+                data=b"TRIGGER_500",
+                headers={"Content-Type": "audio/wav"},
+                method="POST",
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx500:
+                opener.open(err_req, timeout=5)
+            self.assertEqual(ctx500.exception.code, 500)
+
+            # /set_background valid JPEG -> 200; invalid bytes -> 422
+            ok_enc, jpg_buf = cv2.imencode(".jpg", bg)
+            self.assertTrue(ok_enc)
+            bg_req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/set_background",
+                data=jpg_buf.tobytes(),
+                headers={"Content-Type": "image/jpeg"},
+                method="POST",
+            )
+            with opener.open(bg_req, timeout=5) as resp:
+                self.assertTrue(json.loads(resp.read().decode("utf-8"))["ok"])
+
+            bad_bg_req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/set_background",
+                data=b"not-an-image",
+                headers={"Content-Type": "image/jpeg"},
+                method="POST",
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx_bg:
+                opener.open(bad_bg_req, timeout=5)
+            self.assertEqual(ctx_bg.exception.code, 422)
+
+            # Truncated body (Content-Length > actual bytes) -> 400 (R4)
+            with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+                sock.sendall(
+                    b"POST /render_chunk HTTP/1.1\r\n"
+                    b"Host: 127.0.0.1\r\n"
+                    b"Content-Length: 100\r\n"
+                    b"Connection: close\r\n\r\n"
+                    b"short"
+                )
+                sock.shutdown(socket.SHUT_WR)
+                raw_resp = b""
+                while True:
+                    chunk = sock.recv(4096)
+                    if not chunk:
+                        break
+                    raw_resp += chunk
+                self.assertIn(b"400", raw_resp.splitlines()[0])
+                self.assertIn(b"truncated_body", raw_resp)
+        finally:
+            server.shutdown()
+            server.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

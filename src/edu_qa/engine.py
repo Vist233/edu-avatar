@@ -8,7 +8,7 @@ import math
 from pathlib import Path
 import re
 import time
-from typing import Iterable
+from typing import Iterable, Iterator
 
 from .llm_client import FallbackLLMClient
 from .prompts import (
@@ -18,6 +18,7 @@ from .prompts import (
     build_interview_messages,
     parse_length_directive,
     sanitize_for_speech,
+    split_for_streaming,
 )
 
 
@@ -59,6 +60,23 @@ class FeedbackResult:
     feedback_text: str
     provider: str = "offline"
     follow_up: str = ""
+
+
+@dataclass(frozen=True)
+class StreamSentenceChunk:
+    text: str
+    is_first: bool
+    is_final: bool
+    provider: str
+    model: str
+    matched: bool
+    item_id: str | None
+    topic: str | None
+    length: str
+    key_points: tuple[str, ...] = ()
+    follow_up: str | None = None
+    confidence: float = 0.0
+    mode: str = "interview_answer"
 
 
 def _normalize(text: str) -> str:
@@ -306,6 +324,182 @@ class EduQAEngine:
             }
         )
         return resp
+
+    def answer_question_stream(
+        self,
+        query: str,
+        length: str | None = None,
+        include_follow_up: bool = False,
+        strict_kb: bool | None = None,
+    ) -> Iterator[StreamSentenceChunk]:
+        """Yields sanitized Chinese sentences as soon as the first sentence boundary arrives."""
+        resolved_length, cleaned_query = parse_length_directive(query, explicit_length=length)
+        profile = LENGTH_PROFILES.get(resolved_length, LENGTH_PROFILES[DEFAULT_LENGTH])
+        use_strict = self.strict_kb if strict_kb is None else strict_kb
+
+        matched_item, score = self.find_best_match(cleaned_query)
+
+        def _make_chunk(
+            text: str,
+            *,
+            is_first: bool,
+            is_final: bool,
+            provider: str,
+            model: str,
+            mode: str,
+        ) -> StreamSentenceChunk:
+            return StreamSentenceChunk(
+                text=text,
+                is_first=is_first,
+                is_final=is_final,
+                provider=provider,
+                model=model,
+                matched=matched_item is not None,
+                item_id=matched_item.id if matched_item else None,
+                topic=matched_item.topic if matched_item else ("通用技术问答" if mode != "refusal" else None),
+                length=resolved_length,
+                key_points=matched_item.key_points if matched_item else (),
+                follow_up=matched_item.follow_up if matched_item else None,
+                confidence=score,
+                mode=mode,
+            )
+
+        if use_strict and matched_item is None:
+            self._append_log({"ts": time.time(), "type": "qa_stream", "query": cleaned_query, "mode": "refusal"})
+            yield _make_chunk(
+                self.OUT_OF_SCOPE_REPLY,
+                is_first=True,
+                is_final=True,
+                provider="offline",
+                model="deterministic-kb",
+                mode="refusal",
+            )
+            return
+
+        messages = build_interview_messages(
+            question=cleaned_query,
+            length=resolved_length,
+            reference_question=matched_item.question if matched_item else None,
+            reference_points=matched_item.key_points if matched_item else (),
+            reference_answer=matched_item.standard_answer if matched_item else None,
+            include_follow_up=include_follow_up,
+            follow_up=matched_item.follow_up if matched_item else None,
+        )
+        stream_pack = self.llm_client.chat_stream(
+            messages=messages,
+            max_tokens=profile.max_tokens,
+            temperature=0.25,
+        )
+
+        if stream_pack is None:
+            if matched_item is not None:
+                full = self._format_offline_answer(matched_item, resolved_length, include_follow_up)
+                mode = "standard_answer"
+            else:
+                full = self.OUT_OF_SCOPE_REPLY
+                mode = "refusal"
+            segs = split_for_streaming(full)
+            for idx, seg in enumerate(segs):
+                yield _make_chunk(
+                    seg,
+                    is_first=(idx == 0),
+                    is_final=(idx == len(segs) - 1),
+                    provider="offline",
+                    model="deterministic-kb",
+                    mode=mode,
+                )
+            self._append_log(
+                {
+                    "ts": time.time(),
+                    "type": "qa_stream",
+                    "query": cleaned_query,
+                    "item_id": matched_item.id if matched_item else None,
+                    "length": resolved_length,
+                    "provider": "offline",
+                    "chars": len(full),
+                }
+            )
+            return
+
+        provider, model, delta_iter = stream_pack
+        buf = ""
+        sent_count = 0
+        total_chars = 0
+        sentence_end_re = re.compile(r"(?<=[。！？!?；;\n])")
+        soft_clause_re = re.compile(r"(?<=[，,、：:])")
+
+        try:
+            for delta in delta_iter:
+                buf += delta
+                # Flush complete sentences immediately as soon as sentence-end punctuation appears
+                while True:
+                    parts = sentence_end_re.split(buf)
+                    if len(parts) > 1:
+                        ready_raw = parts[0]
+                        buf = "".join(parts[1:])
+                        ready = sanitize_for_speech(ready_raw)
+                        if ready:
+                            total_chars += len(ready)
+                            yield _make_chunk(
+                                ready,
+                                is_first=(sent_count == 0),
+                                is_final=False,
+                                provider=provider,
+                                model=model,
+                                mode="interview_answer",
+                            )
+                            sent_count += 1
+                        continue
+                    # For the very first chunk only, if LLM writes a long opening clause (>36 chars),
+                    # flush at the first comma so TTS can start speaking within SLA.
+                    if sent_count == 0 and len(buf) >= 36:
+                        cparts = soft_clause_re.split(buf, maxsplit=1)
+                        if len(cparts) > 1 and len(cparts[0].strip()) >= 12:
+                            ready = sanitize_for_speech(cparts[0])
+                            buf = cparts[1]
+                            if ready:
+                                total_chars += len(ready)
+                                yield _make_chunk(
+                                    ready,
+                                    is_first=True,
+                                    is_final=False,
+                                    provider=provider,
+                                    model=model,
+                                    mode="interview_answer",
+                                )
+                                sent_count += 1
+                                continue
+                    break
+
+            tail = sanitize_for_speech(buf)
+            if tail:
+                total_chars += len(tail)
+                yield _make_chunk(
+                    tail,
+                    is_first=(sent_count == 0),
+                    is_final=True,
+                    provider=provider,
+                    model=model,
+                    mode="interview_answer",
+                )
+                sent_count += 1
+        finally:
+            close_fn = getattr(delta_iter, "close", None)
+            if callable(close_fn):
+                close_fn()
+            self._append_log(
+                {
+                    "ts": time.time(),
+                    "type": "qa_stream",
+                    "query": cleaned_query,
+                    "item_id": matched_item.id if matched_item else None,
+                    "length": resolved_length,
+                    "provider": provider,
+                    "model": model,
+                    "chars": total_chars,
+                    "chunks": sent_count,
+                }
+            )
 
     def evaluate_learner_answer(self, item_id: str, learner_answer: str) -> FeedbackResult:
         target = next((it for it in self.items if it.id == item_id), None)

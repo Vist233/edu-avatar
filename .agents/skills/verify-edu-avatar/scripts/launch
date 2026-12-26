@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+RUN_DIR="${1:?Usage: launch <RUN_DIR> [--live]}"
+MODE="${2:---offline}"
+REPO_ROOT="$(cd "$(dirname "$0")/../../../.." && pwd)"
+PYTHON_BIN="${PYTHON_BIN:-$HOME/.pyenv/versions/Agent/bin/python}"
+if [[ ! -x "$PYTHON_BIN" ]]; then
+  PYTHON_BIN="$(command -v python3)"
+fi
+
+mkdir -p "$RUN_DIR/uploads" "$RUN_DIR/evidence" "$RUN_DIR/logs"
+
+PORT="$("$PYTHON_BIN" -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
+
+ARGS=(-m edu_qa.server --host 127.0.0.1 --port "$PORT" --uploads-dir "$RUN_DIR/uploads")
+if [[ "$MODE" != "--live" ]]; then
+  ARGS+=(--offline)
+fi
+
+PYTHONPATH="$REPO_ROOT/src" "$PYTHON_BIN" "${ARGS[@]}" >"$RUN_DIR/logs/server.stdout.log" 2>"$RUN_DIR/logs/server.stderr.log" &
+SERVER_PID=$!
+
+"$PYTHON_BIN" - "$PORT" "$SERVER_PID" "$RUN_DIR" <<'PY'
+import json, sys, time, urllib.request
+port, pid, run_dir = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3]
+base = f"http://127.0.0.1:{port}"
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+for _ in range(50):
+    try:
+        with opener.open(f"{base}/health", timeout=2) as r:
+            h = json.loads(r.read().decode("utf-8"))
+            if h.get("status") == "ok":
+                state = {"pid": pid, "port": port, "base_url": base, "uploads_dir": f"{run_dir}/uploads"}
+                with open(f"{run_dir}/state.json", "w", encoding="utf-8") as fh:
+                    json.dump(state, fh, indent=2)
+                print(json.dumps(state))
+                sys.exit(0)
+    except Exception:
+        time.sleep(0.15)
+sys.exit("edu_qa.server failed readiness check")
+PY

@@ -6,22 +6,23 @@
 
 ---
 
-## 一、当前已核验状态（可直接接续）
+## 一、当前已核验状态（2026-12-26 Step 2–4 收尾）
 
-1. **无后台残留**：所有 Colab T4 会话（`edu-avatar` / `edu-musetalk` / `edu-live`）均已 `colab stop` 终止；本机无常驻服务进程。
+1. **无后台残留**：所有 Colab T4 会话（含 `edu-step4`）均已 `colab stop` 终止（`colab sessions` 核验 0 活跃会话）；本机无常驻服务进程。
 2. **代码与测试基线**：
-   - 公开仓库 `Vist233/edu-avatar` 已就绪，单元测试 **10 / 10 通过**（`tests/test_edu_qa.py`），真实 HTTP 服务 E2E（`scripts/e2e_verify.py`）**PASS**。
-   - 已落地模块：
-     - `data/interview_bank.json`：10 道 2025–2026 字节/阿里/腾讯高频 AI Agent / LLM / RAG / 推理优化面试题与 Rubric 考点；
-     - `src/edu_qa/llm_client.py`：`Vist233/nokey`（`127.0.0.1:4141/v1`）优先 → `DEEPSEEK_API_KEY`（硬上限 `<= $1.00`）→ 离线确定性兜底；
-     - `src/edu_qa/prompts.py` & `engine.py`：三档长度（`short` / `medium` / `detailed`）、口语化去 Markdown、中文标点分句、学员回答 Rubric 打分；
-     - `src/edu_qa/tts.py`：零 PyTorch 复用 `Vist233/tiny-zh-tts` ONNX INT8（实测单句 `14.2 ms`，`416×` 实时）；
-     - `src/edu_qa/onboarding.py` & `server.py`：统一阶段 A 入驻（`POST /v1/avatar/onboard` 支持上传真人视频转 25fps Ping-Pong 循环、照片转 25fps 微动循环、上传真实背景图），及 `POST /v1/render_lipsync` 远程 GPU 桥接；
-     - `scripts/replace_background.py`：RVM-MobileNetV3 真实背景替换（浅景深虚化 + 光照融合）；
-     - `start.sh`：本机开箱即用启动器（支持 `--with-nokey`、`--host 0.0.0.0`、`--share` Cloudflare 公网端口暴露）。
-3. **已验证产物（本地 `artifacts/qa_pack/`，已 `.gitignore`）**：
-   - `MuseTalk 1.5` 真人高清口型 MP4 + RVM 真实办公室背景替换 MP4（已抽第 60 帧视觉复核通过）；
-   - 真实延迟实测矩阵见 [docs/metrics-and-test-spec.md](metrics-and-test-spec.md)。
+   - 公开仓库 `Vist233/edu-avatar` 单元测试 **15 / 15 通过**（`tests/test_edu_qa.py`，零跳过核心用例）；
+   - 端到端验证技能 `.agents/skills/verify-edu-avatar` 实跑 **5 / 5 PROVED**（`qa-streaming`、`asr-voice`、`feedback-rubric`、`avatar-onboarding`、`ui-interview-room`）；
+   - Step 2、Step 3、Step 4 均已完成 `dev-base` 独立 SubAgent 对抗冷审并修复全部 P0/P1/P2 问题。
+3. **Step 2 已验收实测（`artifacts/sla_bench_step2.json`）**：
+   - 后端 ASR（`src/edu_qa/asr.py` + `POST /v1/asr`，`sherpa-onnx` SenseVoice INT8）：3 条中文真实语音平均 **`91.0 ms`**、`CER = 0.0%`（目标 `<= 500 ms`、`<= 8%`）；
+   - 真流式首句抢跑（`FallbackLLMClient.chat_stream()` + 中文句末标点流式切句 + `tiny-zh-tts`）：平均首句开口延迟 **TTFA = `577.5 ms`**（目标 `<= 1200 ms`），问答命中率 `3/3`（100%），DeepSeek 实耗 `$0.001174`；
+   - 随时打断中止耗时：**`0.06 ms`**（目标 `<= 300 ms`），二次追问首块 `497.9 ms`。
+4. **Step 3 已验收实测（`web/index.html` + `scripts/e2e_browser_verify.py`）**：
+   - 重构为沉浸式深色 AI 视频面试间（居中纯净真人视频、无底部字幕框、底部毛玻璃控制条 + 语音波形环 + 分段式 30s/60s/120s 胶囊、右侧可折叠抽屉）；
+   - Playwright 实测桌面端（1440×900）与移动端（390×844）**0 控制台报错、0 HTTP 失败、无横向溢出**，修复 12 项冷审发现（含 DOM XSS、CSS URL 注入、音频队列竞态、TTS 并发锁）。
+5. **Step 4 已落地与真实边界（`scripts/realtime_gpu_worker.py` + `artifacts/step4_verify/`）**：
+   - **已实测**：Colab Tesla T4 上验证 `PreCachedRVMCompositor`（343 帧 RVM-MobileNetV3 一次性预计算 `16.8 s`；在线换真实背景热切换 **`14.6 ms`**；`passthrough_rvm_only` 分块合成+编码热态 **`26.4–26.8 FPS` / `1.87–1.90 s`**，冷启动首包 `3.45 s`；抽帧 [step4_frame.jpg](../artifacts/step4_verify/step4_frame.jpg) 视觉复核发丝边缘与真实办公室虚化背景清晰无糊嘴）；
+   - **未覆盖项（如实标注）**：`realtime_gpu_worker.py` 独立运行时为 `passthrough_rvm_only`（响应头显式返回 `X-LipSync-Real: false`，按输入 WAV 真实时长驱动帧数不截断）；`OpenAvatarChat` 双向 WebRTC 实时推流、实时 GPU 口型推理插件挂载及 `LivePortrait` 单图 GPU 驱动仍需在常驻单卡 GPU 节点完成联调。
 
 ---
 

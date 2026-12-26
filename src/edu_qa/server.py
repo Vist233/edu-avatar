@@ -7,15 +7,19 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import shutil
+import tempfile
+import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 
+from .asr import ALLOWED_AUDIO_EXTS, ASRAdapter, MAX_AUDIO_BYTES
 from .engine import EduQAEngine
 from .llm_client import BudgetExceededError, FallbackLLMClient
 from .onboarding import AvatarOnboardingManager
-from .prompts import split_for_streaming
 from .tts import TinyZhTTSAdapter
 
 
@@ -28,6 +32,8 @@ DEFAULT_UPLOADS_DIR = REPO_ROOT / "uploads"
 ALLOWED_AVATAR_EXTS = {".mp4", ".mov", ".webm", ".jpg", ".jpeg", ".png"}
 ALLOWED_BG_EXTS = {".jpg", ".jpeg", ".png", ".webp"}
 MAX_UPLOAD_BYTES = 100 * 1024 * 1024
+MAX_JSON_BYTES = 2 * 1024 * 1024  # 2 MB cap for JSON API bodies
+SOCKET_TIMEOUT_SEC = 30.0
 
 
 def _safe_filename(raw_name: str, fallback: str) -> str:
@@ -55,27 +61,69 @@ def build_handler(
     web_path: Path = DEFAULT_WEB_PATH,
     uploads_dir: Path = DEFAULT_UPLOADS_DIR,
     remote_lipsync_url: str | None = None,
+    asr: ASRAdapter | None = None,
 ) -> type[BaseHTTPRequestHandler]:
     profile_path = uploads_dir / "active_profile.json"
+    profile_lock = threading.Lock()
     onboarding = AvatarOnboardingManager(uploads_dir=uploads_dir)
+    asr_adapter = asr if asr is not None else ASRAdapter()
     lipsync_url = (remote_lipsync_url or os.environ.get("REMOTE_LIPSYNC_URL", "")).rstrip("/")
 
+    def _public_profile(prof: dict) -> dict:
+        return {k: v for k, v in prof.items() if not k.endswith("_path")}
+
     def _read_profile() -> dict:
-        if profile_path.is_file():
-            try:
-                return json.loads(profile_path.read_text(encoding="utf-8"))
-            except json.JSONDecodeError:
-                pass
-        return {"avatar_url": "/assets/real_interviewer.jpg", "avatar_is_video": False, "background_url": None}
+        with profile_lock:
+            if profile_path.is_file():
+                try:
+                    return json.loads(profile_path.read_text(encoding="utf-8"))
+                except json.JSONDecodeError:
+                    pass
+            return {"avatar_url": "/assets/real_interviewer.jpg", "avatar_is_video": False, "background_url": None}
 
     def _write_profile(patch: dict) -> dict:
-        prof = _read_profile()
-        prof.update(patch)
-        profile_path.parent.mkdir(parents=True, exist_ok=True)
-        profile_path.write_text(json.dumps(prof, ensure_ascii=False, indent=2), encoding="utf-8")
-        return prof
+        with profile_lock:
+            prof = {"avatar_url": "/assets/real_interviewer.jpg", "avatar_is_video": False, "background_url": None}
+            if profile_path.is_file():
+                try:
+                    prof.update(json.loads(profile_path.read_text(encoding="utf-8")))
+                except json.JSONDecodeError:
+                    pass
+            prof.update(patch)
+            profile_path.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp_name = tempfile.mkstemp(dir=str(profile_path.parent), suffix=".tmp")
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    json.dump(prof, fh, ensure_ascii=False, indent=2)
+                os.replace(tmp_name, profile_path)
+            except BaseException:
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+                raise
+            return prof
 
     class EduQAHandler(BaseHTTPRequestHandler):
+        def setup(self) -> None:
+            super().setup()
+            try:
+                self.connection.settimeout(SOCKET_TIMEOUT_SEC)
+            except Exception:
+                pass
+
+        def _req_path(self) -> str:
+            return urllib.parse.urlsplit(self.path).path
+
+        def _stream_file(self, target: Path, content_type: str) -> None:
+            size = target.stat().st_size
+            self.send_response(200)
+            self._send_cors()
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(size))
+            self.end_headers()
+            with target.open("rb") as fh:
+                shutil.copyfileobj(fh, self.wfile, length=65536)
         def _send_cors(self) -> None:
             self.send_header("Access-Control-Allow-Origin", "*")
             self.send_header("Access-Control-Allow-Methods", "GET, POST, HEAD, OPTIONS")
@@ -96,8 +144,9 @@ def build_handler(
             self.end_headers()
 
         def do_HEAD(self) -> None:  # noqa: N802
-            if self.path.startswith("/videos/"):
-                name = Path(self.path[len("/videos/"):]).name
+            req_path = self._req_path()
+            if req_path.startswith("/videos/"):
+                name = Path(req_path[len("/videos/"):]).name
                 vid = REPO_ROOT / "artifacts" / "qa_pack" / "videos" / name
                 if vid.is_file():
                     self.send_response(200)
@@ -113,35 +162,36 @@ def build_handler(
             self.end_headers()
 
         def do_GET(self) -> None:  # noqa: N802
-            if self.path == "/v1/profile":
-                self._send_json(200, _read_profile())
+            req_path = self._req_path()
+            if req_path == "/v1/profile":
+                self._send_json(200, _public_profile(_read_profile()))
                 return
 
-            if self.path == "/v1/avatars":
+            if req_path == "/v1/avatars":
                 self._send_json(200, {"avatars": onboarding.list_assets()})
                 return
 
-            if self.path.startswith("/uploads/"):
-                parts = Path(self.path[len("/uploads/"):]).parts
+            if req_path.startswith("/uploads/"):
+                rel = req_path[len("/uploads/"):]
+                parts = Path(rel).parts
                 target = None
                 if len(parts) == 2 and parts[0] in ("avatars", "backgrounds"):
-                    target = uploads_dir / parts[0] / Path(parts[1]).name
+                    target = (uploads_dir / parts[0] / Path(parts[1]).name).resolve()
                 elif len(parts) == 3 and parts[0] == "assets":
-                    target = uploads_dir / "assets" / Path(parts[1]).name / Path(parts[2]).name
-                if target is not None and target.is_file():
-                    body = target.read_bytes()
-                    self.send_response(200)
-                    self._send_cors()
-                    self.send_header("Content-Type", _mime_for_path(target))
-                    self.send_header("Content-Length", str(len(body)))
-                    self.end_headers()
-                    self.wfile.write(body)
+                    target = (uploads_dir / "assets" / Path(parts[1]).name / Path(parts[2]).name).resolve()
+                try:
+                    uploads_root = uploads_dir.resolve()
+                    is_inside = target is not None and target.is_relative_to(uploads_root)
+                except Exception:
+                    is_inside = False
+                if is_inside and target is not None and target.is_file():
+                    self._stream_file(target, _mime_for_path(target))
                     return
                 self._send_json(404, {"error": "upload_not_found"})
                 return
 
-            if self.path.startswith("/assets/"):
-                name = Path(self.path[len("/assets/"):]).name
+            if req_path.startswith("/assets/"):
+                name = Path(req_path[len("/assets/"):]).name
                 asset = REPO_ROOT / "assets" / name
                 if asset.is_file():
                     suffix = asset.suffix.lower()
@@ -150,51 +200,36 @@ def build_handler(
                         if suffix == ".png"
                         else ("image/jpeg" if suffix in (".jpg", ".jpeg") else "application/octet-stream")
                     )
-                    body = asset.read_bytes()
-                    self.send_response(200)
-                    self._send_cors()
-                    self.send_header("Content-Type", ctype)
-                    self.send_header("Content-Length", str(len(body)))
-                    self.end_headers()
-                    self.wfile.write(body)
+                    self._stream_file(asset, ctype)
                     return
                 self._send_json(404, {"error": "asset_not_found"})
                 return
 
-            if self.path.startswith("/videos/"):
-                name = Path(self.path[len("/videos/"):]).name
+            if req_path.startswith("/videos/"):
+                name = Path(req_path[len("/videos/"):]).name
                 vid = REPO_ROOT / "artifacts" / "qa_pack" / "videos" / name
                 if vid.is_file():
-                    body = vid.read_bytes()
-                    self.send_response(200)
-                    self._send_cors()
-                    self.send_header("Content-Type", "video/mp4")
-                    self.send_header("Content-Length", str(len(body)))
-                    self.end_headers()
-                    self.wfile.write(body)
+                    self._stream_file(vid, "video/mp4")
                     return
                 self._send_json(404, {"error": "video_not_found"})
                 return
 
-            if self.path in ("/", "/index.html"):
+            if req_path in ("/", "/index.html"):
                 if web_path.is_file():
-                    body = web_path.read_bytes()
-                    self.send_response(200)
-                    self.send_header("Content-Type", "text/html; charset=utf-8")
-                    self.send_header("Content-Length", str(len(body)))
-                    self.end_headers()
-                    self.wfile.write(body)
+                    self._stream_file(web_path, "text/html; charset=utf-8")
                     return
                 self._send_json(404, {"error": "web_ui_missing"})
                 return
 
-            if self.path == "/health":
+            if req_path == "/health":
                 self._send_json(
                     200,
                     {
                         "status": "ok",
                         "items": len(engine.items),
                         "tts_available": tts.is_available(),
+                        "asr_available": asr_adapter.is_available(),
+                        "asr_backend": asr_adapter.backend_name(),
                         "nokey_base_url": engine.llm_client.nokey_base_url,
                         "deepseek_fallback_configured": bool(engine.llm_client.deepseek_api_key),
                         "deepseek_spent_usd": round(engine.llm_client.spent_usd, 6),
@@ -205,7 +240,7 @@ def build_handler(
                 )
                 return
 
-            if self.path == "/v1/models":
+            if req_path == "/v1/models":
                 self._send_json(
                     200,
                     {
@@ -219,7 +254,7 @@ def build_handler(
                 )
                 return
 
-            if self.path == "/v1/questions":
+            if req_path == "/v1/questions":
                 self._send_json(
                     200,
                     {
@@ -242,16 +277,58 @@ def build_handler(
             self._send_json(404, {"error": "not_found"})
 
         def do_POST(self) -> None:  # noqa: N802
-            length = int(self.headers.get("Content-Length", "0"))
-            if self.path in ("/v1/upload/avatar", "/v1/upload/background", "/v1/avatar/onboard"):
+            req_path = self._req_path()
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+            except ValueError:
+                self._send_json(400, {"error": "invalid_content_length"})
+                return
+            if length < 0:
+                self._send_json(400, {"error": "invalid_content_length"})
+                return
+
+            if req_path == "/v1/asr":
+                if length <= 0 or length > MAX_AUDIO_BYTES:
+                    self._send_json(400, {"error": "invalid_audio_size", "max_bytes": MAX_AUDIO_BYTES})
+                    return
+                if not asr_adapter.is_available():
+                    self._send_json(503, {"error": "asr_unavailable"})
+                    return
+                fname = _safe_filename(self.headers.get("X-Filename", "audio.webm"), "audio.webm")
+                ext = Path(fname).suffix.lower() or ".webm"
+                if ext not in ALLOWED_AUDIO_EXTS:
+                    self._send_json(400, {"error": "unsupported_audio_extension", "allowed": sorted(ALLOWED_AUDIO_EXTS)})
+                    return
+                raw_audio = self.rfile.read(length)
+                try:
+                    res = asr_adapter.transcribe_bytes(raw_audio, filename=fname)
+                except ValueError as exc:
+                    self._send_json(422, {"error": "invalid_audio", "detail": str(exc)})
+                    return
+                except Exception as exc:
+                    self._send_json(502, {"error": "asr_failed", "detail": str(exc)})
+                    return
+                self._send_json(
+                    200,
+                    {
+                        "text": res.text,
+                        "backend": res.backend,
+                        "elapsed_ms": res.elapsed_ms,
+                    },
+                )
+                return
+
+            if req_path in ("/v1/upload/avatar", "/v1/upload/background", "/v1/avatar/onboard"):
                 if length <= 0 or length > MAX_UPLOAD_BYTES:
                     self._send_json(400, {"error": "invalid_upload_size", "max_bytes": MAX_UPLOAD_BYTES})
                     return
-                is_onboard = self.path == "/v1/avatar/onboard"
-                is_avatar = self.path.endswith("/avatar") or is_onboard
+                is_onboard = req_path == "/v1/avatar/onboard"
+                is_avatar = req_path.endswith("/avatar") or is_onboard
                 kind = "avatars" if is_avatar else "backgrounds"
                 allowed = ALLOWED_AVATAR_EXTS if is_avatar else ALLOWED_BG_EXTS
-                raw_name = self.headers.get("X-Filename", "custom.mp4" if is_avatar else "custom_bg.jpg")
+                raw_name = urllib.parse.unquote(
+                    self.headers.get("X-Filename", "custom.mp4" if is_avatar else "custom_bg.jpg")
+                )
                 fname = _safe_filename(raw_name, "custom.mp4" if is_avatar else "custom_bg.jpg")
                 ext = Path(fname).suffix.lower()
                 if ext not in allowed:
@@ -261,7 +338,17 @@ def build_handler(
                 dst_dir = uploads_dir / kind
                 dst_dir.mkdir(parents=True, exist_ok=True)
                 dst = dst_dir / fname
-                dst.write_bytes(raw_bytes)
+                fd, tmp_up = tempfile.mkstemp(dir=str(dst_dir), suffix=".part")
+                try:
+                    with os.fdopen(fd, "wb") as fh:
+                        fh.write(raw_bytes)
+                    os.replace(tmp_up, dst)
+                except BaseException:
+                    try:
+                        os.unlink(tmp_up)
+                    except OSError:
+                        pass
+                    raise
                 url = f"/uploads/{kind}/{fname}"
                 if is_onboard:
                     try:
@@ -279,7 +366,7 @@ def build_handler(
                             "driver_mode": asset.driver_mode,
                         }
                     )
-                    self._send_json(200, {"ok": True, "asset": asset.__dict__, "profile": prof})
+                    self._send_json(200, {"ok": True, "asset": asset.__dict__, "profile": _public_profile(prof)})
                     return
                 if is_avatar:
                     prof = _write_profile(
@@ -291,17 +378,20 @@ def build_handler(
                     )
                 else:
                     prof = _write_profile({"background_url": url, "background_path": str(dst)})
-                self._send_json(200, {"ok": True, "url": url, "bytes": len(raw_bytes), "profile": prof})
+                self._send_json(200, {"ok": True, "url": url, "bytes": len(raw_bytes), "profile": _public_profile(prof)})
                 return
 
-            raw_body = self.rfile.read(length).decode("utf-8") if length > 0 else "{}"
+            if length > MAX_JSON_BYTES:
+                self._send_json(413, {"error": "payload_too_large", "max_bytes": MAX_JSON_BYTES})
+                return
             try:
+                raw_body = self.rfile.read(length).decode("utf-8") if length > 0 else "{}"
                 data = json.loads(raw_body)
-            except json.JSONDecodeError:
+            except (UnicodeDecodeError, json.JSONDecodeError):
                 self._send_json(400, {"error": "invalid_json"})
                 return
 
-            if self.path == "/v1/chat/completions":
+            if req_path == "/v1/chat/completions":
                 messages = data.get("messages", [])
                 user_msg = ""
                 for msg in reversed(messages):
@@ -323,6 +413,101 @@ def build_handler(
                 include_follow_up = bool(data.get("include_follow_up", False))
                 strict_kb = data.get("strict_kb")
 
+                created = int(time.time())
+                completion_id = f"chatcmpl-{uuid.uuid4().hex[:12]}"
+
+                if data.get("stream"):
+                    stream_iter = None
+                    try:
+                        stream_iter = engine.answer_question_stream(
+                            user_msg,
+                            length=explicit_length,
+                            include_follow_up=include_follow_up,
+                            strict_kb=strict_kb,
+                        )
+                        first_chunk = next(stream_iter, None)
+                    except BudgetExceededError as exc:
+                        if stream_iter is not None and callable(getattr(stream_iter, "close", None)):
+                            stream_iter.close()
+                        self._send_json(402, {"error": "budget_exceeded", "detail": str(exc)})
+                        return
+
+                    last_meta: dict | None = None
+                    try:
+                        try:
+                            self.send_response(200)
+                            self._send_cors()
+                            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                            self.send_header("Cache-Control", "no-cache")
+                            self.end_headers()
+                        except (BrokenPipeError, ConnectionResetError):
+                            return
+
+                        def _write_sse(payload_bytes: bytes) -> bool:
+                            try:
+                                self.wfile.write(payload_bytes)
+                                self.wfile.flush()
+                                return True
+                            except (BrokenPipeError, ConnectionResetError):
+                                return False
+
+                        def _emit(ch) -> bool:
+                            nonlocal last_meta
+                            delta = {"content": ch.text}
+                            if ch.is_first:
+                                delta["role"] = "assistant"
+                            last_meta = {
+                                "matched": ch.matched,
+                                "item_id": ch.item_id,
+                                "topic": ch.topic,
+                                "length": ch.length,
+                                "provider": ch.provider,
+                                "model": ch.model,
+                                "confidence": ch.confidence,
+                                "follow_up": ch.follow_up,
+                                "key_points": list(ch.key_points),
+                                "mode": ch.mode,
+                            }
+                            chunk = {
+                                "id": completion_id,
+                                "object": "chat.completion.chunk",
+                                "created": created,
+                                "model": model_name,
+                                "choices": [{"index": 0, "delta": delta, "finish_reason": None}],
+                                "edu_qa_meta": last_meta if ch.is_first else None,
+                            }
+                            return _write_sse(
+                                f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n".encode("utf-8")
+                            )
+
+                        if first_chunk is not None:
+                            if not _emit(first_chunk):
+                                return
+                            for ch in stream_iter:
+                                if not _emit(ch):
+                                    return
+
+                        done_chunk = {
+                            "id": completion_id,
+                            "object": "chat.completion.chunk",
+                            "created": created,
+                            "model": model_name,
+                            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                            "edu_qa_meta": last_meta,
+                        }
+                        if _write_sse(
+                            f"data: {json.dumps(done_chunk, ensure_ascii=False)}\n\n".encode("utf-8")
+                        ):
+                            _write_sse(b"data: [DONE]\n\n")
+                    except Exception:
+                        pass
+                    finally:
+                        if stream_iter is not None:
+                            close_fn = getattr(stream_iter, "close", None)
+                            if callable(close_fn):
+                                close_fn()
+                    return
+
                 try:
                     qa_res = engine.answer_question(
                         user_msg,
@@ -332,45 +517,6 @@ def build_handler(
                     )
                 except BudgetExceededError as exc:
                     self._send_json(402, {"error": "budget_exceeded", "detail": str(exc)})
-                    return
-
-                created = int(time.time())
-                completion_id = f"chatcmpl-{uuid.uuid4().hex[:12]}"
-
-                if data.get("stream"):
-                    self.send_response(200)
-                    self._send_cors()
-                    self.send_header("Content-Type", "text/event-stream; charset=utf-8")
-                    self.send_header("Cache-Control", "no-cache")
-                    self.end_headers()
-                    segments = split_for_streaming(qa_res.answer)
-                    for idx, seg in enumerate(segments):
-                        delta = {"content": seg}
-                        if idx == 0:
-                            delta["role"] = "assistant"
-                        chunk = {
-                            "id": completion_id,
-                            "object": "chat.completion.chunk",
-                            "created": created,
-                            "model": model_name,
-                            "choices": [{"index": 0, "delta": delta, "finish_reason": None}],
-                        }
-                        self.wfile.write(
-                            f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n".encode("utf-8")
-                        )
-                        self.wfile.flush()
-                    done_chunk = {
-                        "id": completion_id,
-                        "object": "chat.completion.chunk",
-                        "created": created,
-                        "model": model_name,
-                        "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
-                    }
-                    self.wfile.write(
-                        f"data: {json.dumps(done_chunk, ensure_ascii=False)}\n\n".encode("utf-8")
-                    )
-                    self.wfile.write(b"data: [DONE]\n\n")
-                    self.wfile.flush()
                     return
 
                 self._send_json(
@@ -404,7 +550,7 @@ def build_handler(
                 )
                 return
 
-            if self.path == "/v1/feedback":
+            if req_path == "/v1/feedback":
                 item_id = str(data.get("item_id", ""))
                 learner_answer = str(data.get("learner_answer", ""))
                 try:
@@ -429,7 +575,7 @@ def build_handler(
                 )
                 return
 
-            if self.path == "/v1/render_lipsync":
+            if req_path == "/v1/render_lipsync":
                 if not lipsync_url:
                     self._send_json(503, {"error": "remote_lipsync_not_configured"})
                     return
@@ -458,7 +604,7 @@ def build_handler(
                 self.wfile.write(mp4_bytes)
                 return
 
-            if self.path == "/v1/tts":
+            if req_path == "/v1/tts":
                 text = str(data.get("text", "")).strip()
                 if not text:
                     self._send_json(400, {"error": "empty_text"})
@@ -492,6 +638,7 @@ def main() -> None:
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8090)
     parser.add_argument("--data", default=str(DEFAULT_DATA_PATH))
+    parser.add_argument("--uploads-dir", default=str(DEFAULT_UPLOADS_DIR))
     parser.add_argument("--offline", action="store_true", help="Disable remote nokey/DeepSeek calls")
     parser.add_argument("--max-budget-usd", type=float, default=1.0)
     args = parser.parse_args()
@@ -506,10 +653,14 @@ def main() -> None:
         log_path=DEFAULT_LOG_PATH,
     )
     tts = TinyZhTTSAdapter()
-    server = ThreadingHTTPServer((args.host, args.port), build_handler(engine, tts))
+    asr = ASRAdapter()
+    server = ThreadingHTTPServer(
+        (args.host, args.port),
+        build_handler(engine, tts, uploads_dir=Path(args.uploads_dir), asr=asr),
+    )
     print(
         f"edu-avatar server listening on http://{args.host}:{args.port} "
-        f"(items={len(engine.items)}, tts={tts.is_available()}, remote={not args.offline})"
+        f"(items={len(engine.items)}, tts={tts.is_available()}, asr={asr.backend_name()}, remote={not args.offline})"
     )
     try:
         server.serve_forever()

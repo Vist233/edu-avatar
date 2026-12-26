@@ -45,12 +45,13 @@
 
 ---
 
-## 三、分步整改与验收计划（一步一步落地）
+## 三、Step 2–4 整改后实测对比矩阵（2026-12-26）
 
-- **Step 1（本步已完成）**：定清 4 大业务场景、硬 SLA 指标与真实延迟实测矩阵（`docs/metrics-and-test-spec.md`），关停闲置 T4。
-- **Step 2（下一步：后端真流式 + 真实 ASR）**：
-  1. 接入真实后端 ASR（`POST /v1/asr`：支持本地轻量 `faster-whisper` / `SenseVoice` 或 OpenAI 兼容 Whisper 端点，兼容任意浏览器麦克风录音上传）；
-  2. 把 `edu_qa` 改为**真 LLM 流式分句**（收到第一个句号立刻吐出第 1 句并立刻触发 `tiny-zh-tts` 14ms 出声，不再等整段生成完），实测将端到端首句延迟从 `46s` 压到 **`< 1.0s`（语音）/ `< 2.0s`（流式分块视频）**；
-  3. 补齐自动化指标验收脚本（实测 ASR 耗时、LLM TTFT、首句 TTFA、打断响应）。
-- **Step 3（现代视频面试间 UI 重构）**：
-  1. 彻底重做 `web/index.html`：改为类似腾讯会议 / HeyGen LiveAvatar 的**全屏沉浸式视频通话布局**——主画面为居中高清真人视频（默认干净无杂物），底部悬浮毛玻璃控制条（按住/点击自然语音说话、随时打断、轻点切 30s/60s/120s 篇幅、右上角折叠式抽屉放题库/反馈/换背景/上传视频）。
+| 指标 | Step 1 基线 | Step 2–4 实测结果 | 目标 SLA | 判定 | 证据来源 |
+| --- | --- | --- | --- | --- | --- |
+| **后端 ASR 延迟 / CER** | 缺失（FAIL） | **`91.0 ms` / `0.0%` CER**（SenseVoice INT8 ONNX，3 条中文样本含 `.wav`/`.webm`） | `<= 500 ms` / `<= 8%` | **PASS** | `artifacts/sla_bench_step2.json` |
+| **首句开口延迟（TTFA）** | `46.38 s`（整段阻塞+隧道） | **`577.5 ms`**（LLM 首句 `455–612 ms` + `tiny-zh-tts` `20–75 ms`） | `<= 1,200 ms` | **PASS** | `artifacts/sla_bench_step2.json` |
+| **打断中止响应（Barge-in）** | 仅手动停止 | **`0.06 ms`** 中止流（二次追问首块 `497.9 ms`） | `<= 300 ms` | **PASS** | `artifacts/sla_bench_step2.json` |
+| **问答命中率 / DeepSeek 花费** | 离线 10/10 | **在线 `3/3`（100%）**，实耗 **`$0.001174`**（预算上限 `$1.00`） | `>= 90%` / `<= $1.00` | **PASS** | `artifacts/sla_bench_step2.json` |
+| **沉浸式视频面试间 UI** | 表单后台风格 | 1440×900 & 390×844 **0 控制台错误、0 HTTP 失败、0 横向溢出**；5/5 功能 `PROVED` | 全链路可用 | **PASS** | `.agents/skills/verify-edu-avatar` |
+| **T4 预缓存 RVM 热换背景** | 每帧现抠 `88.7 FPS` | 一次性预计算 `16.8 s`（343 帧），在线换背景 **`14.6 ms`**；热态分块合成+编码 **`26.4–26.8 FPS`（`1.87–1.90 s`）**（冷启动首包 `3.45 s`；`passthrough_rvm_only`，非动态口型推理） | 实时换背景 + 分块编码 | **PARTIAL**（动态口型推理与 WebRTC 推流待常驻单卡联调） | `artifacts/step4_verify/step4_gpu_bench.json`、`step4_frame.jpg` |
