@@ -68,7 +68,12 @@ def build_handler(
                 name = Path(self.path[len("/assets/"):]).name
                 asset = REPO_ROOT / "assets" / name
                 if asset.is_file():
-                    ctype = "image/png" if asset.suffix == ".png" else "application/octet-stream"
+                    suffix = asset.suffix.lower()
+                    ctype = (
+                        "image/png"
+                        if suffix == ".png"
+                        else ("image/jpeg" if suffix in (".jpg", ".jpeg") else "application/octet-stream")
+                    )
                     body = asset.read_bytes()
                     self.send_response(200)
                     self._send_cors()
