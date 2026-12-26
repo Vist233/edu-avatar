@@ -190,6 +190,10 @@
         <button id="stopBtn" class="danger">打断 / 停止</button>
         <button id="micBtn">语音提问</button>
         <label style="font-size:12px; color:var(--muted); cursor:pointer; padding:8px 10px; border:1px solid var(--border); border-radius:10px; background:var(--panel-2);">
+          上传真人视频
+          <input type="file" id="avatarFileInput" accept="video/mp4,video/webm,video/quicktime,image/*" style="display:none;" />
+        </label>
+        <label style="font-size:12px; color:var(--muted); cursor:pointer; padding:8px 10px; border:1px solid var(--border); border-radius:10px; background:var(--panel-2);">
           替换真实背景
           <input type="file" id="bgFileInput" accept="image/*" style="display:none;" />
         </label>
@@ -281,13 +285,62 @@
     videoEl.addEventListener("play", () => setSpeakingUI(true, "AI 面试官正在口型同步回答..."));
     videoEl.addEventListener("ended", () => stopAllPlayback());
     document.getElementById("stopBtn").onclick = stopAllPlayback;
-    document.getElementById("bgFileInput").onchange = (e) => {
+
+    function applyProfile(prof) {
+      if (!prof) return;
+      if (prof.avatar_url) {
+        if (prof.avatar_is_video) {
+          imgEl.classList.add("hidden");
+          videoEl.classList.remove("hidden");
+          videoEl.src = prof.avatar_url;
+          videoEl.muted = true;
+          videoEl.loop = true;
+          videoEl.play().catch(() => {});
+        } else {
+          videoEl.classList.add("hidden");
+          imgEl.classList.remove("hidden");
+          imgEl.src = prof.avatar_url;
+        }
+      }
+      if (prof.background_url) {
+        stageEl.style.backgroundImage = `url(${prof.background_url})`;
+        stageEl.style.backgroundSize = "cover";
+        stageEl.style.backgroundPosition = "center";
+      }
+    }
+
+    fetch(`${apiBase}/v1/profile`).then((r) => r.json()).then(applyProfile).catch(() => {});
+
+    document.getElementById("avatarFileInput").onchange = async (e) => {
       const file = e.target.files && e.target.files[0];
       if (!file) return;
-      const url = URL.createObjectURL(file);
-      stageEl.style.backgroundImage = `url(${url})`;
-      stageEl.style.backgroundSize = "cover";
-      stageEl.style.backgroundPosition = "center";
+      setSpeakingUI(false, "正在上传真人底片视频...");
+      const resp = await fetch(`${apiBase}/v1/upload/avatar`, {
+        method: "POST",
+        headers: { "X-Filename": encodeURIComponent(file.name) },
+        body: file
+      });
+      const res = await resp.json();
+      if (resp.ok && res.profile) {
+        applyProfile(res.profile);
+        setSpeakingUI(false, "已切换为你上传的真人底片");
+      } else {
+        setSpeakingUI(false, `上传失败: ${res.error || "unknown"}`);
+      }
+    };
+
+    document.getElementById("bgFileInput").onchange = async (e) => {
+      const file = e.target.files && e.target.files[0];
+      if (!file) return;
+      const resp = await fetch(`${apiBase}/v1/upload/background`, {
+        method: "POST",
+        headers: { "X-Filename": encodeURIComponent(file.name) },
+        body: file
+      });
+      const res = await resp.json();
+      if (resp.ok && res.profile) {
+        applyProfile(res.profile);
+      }
     };
 
     async function playLipSyncOrAudio(itemId, length, text) {

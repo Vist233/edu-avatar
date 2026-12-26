@@ -19,18 +19,60 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_DATA_PATH = REPO_ROOT / "data" / "interview_bank.json"
 DEFAULT_WEB_PATH = REPO_ROOT / "web" / "index.html"
 DEFAULT_LOG_PATH = REPO_ROOT / "logs" / "sessions.jsonl"
+DEFAULT_UPLOADS_DIR = REPO_ROOT / "uploads"
+
+ALLOWED_AVATAR_EXTS = {".mp4", ".mov", ".webm", ".jpg", ".jpeg", ".png"}
+ALLOWED_BG_EXTS = {".jpg", ".jpeg", ".png", ".webp"}
+MAX_UPLOAD_BYTES = 100 * 1024 * 1024
+
+
+def _safe_filename(raw_name: str, fallback: str) -> str:
+    base = Path(raw_name or fallback).name
+    cleaned = "".join(ch if (ch.isalnum() or ch in "._-") else "_" for ch in base)
+    return cleaned or fallback
+
+
+def _mime_for_path(path: Path) -> str:
+    ext = path.suffix.lower()
+    return {
+        ".mp4": "video/mp4",
+        ".mov": "video/quicktime",
+        ".webm": "video/webm",
+        ".png": "image/png",
+        ".jpg": "image/jpeg",
+        ".jpeg": "image/jpeg",
+        ".webp": "image/webp",
+    }.get(ext, "application/octet-stream")
 
 
 def build_handler(
     engine: EduQAEngine,
     tts: TinyZhTTSAdapter,
     web_path: Path = DEFAULT_WEB_PATH,
+    uploads_dir: Path = DEFAULT_UPLOADS_DIR,
 ) -> type[BaseHTTPRequestHandler]:
+    profile_path = uploads_dir / "active_profile.json"
+
+    def _read_profile() -> dict:
+        if profile_path.is_file():
+            try:
+                return json.loads(profile_path.read_text(encoding="utf-8"))
+            except json.JSONDecodeError:
+                pass
+        return {"avatar_url": "/assets/real_interviewer.jpg", "avatar_is_video": False, "background_url": None}
+
+    def _write_profile(patch: dict) -> dict:
+        prof = _read_profile()
+        prof.update(patch)
+        profile_path.parent.mkdir(parents=True, exist_ok=True)
+        profile_path.write_text(json.dumps(prof, ensure_ascii=False, indent=2), encoding="utf-8")
+        return prof
+
     class EduQAHandler(BaseHTTPRequestHandler):
         def _send_cors(self) -> None:
             self.send_header("Access-Control-Allow-Origin", "*")
-            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-            self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, HEAD, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Filename")
 
         def _send_json(self, status: int, payload: dict) -> None:
             body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -64,6 +106,26 @@ def build_handler(
             self.end_headers()
 
         def do_GET(self) -> None:  # noqa: N802
+            if self.path == "/v1/profile":
+                self._send_json(200, _read_profile())
+                return
+
+            if self.path.startswith("/uploads/"):
+                parts = Path(self.path[len("/uploads/"):]).parts
+                if len(parts) == 2 and parts[0] in ("avatars", "backgrounds"):
+                    target = uploads_dir / parts[0] / Path(parts[1]).name
+                    if target.is_file():
+                        body = target.read_bytes()
+                        self.send_response(200)
+                        self._send_cors()
+                        self.send_header("Content-Type", _mime_for_path(target))
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+                        return
+                self._send_json(404, {"error": "upload_not_found"})
+                return
+
             if self.path.startswith("/assets/"):
                 name = Path(self.path[len("/assets/"):]).name
                 asset = REPO_ROOT / "assets" / name
@@ -165,6 +227,38 @@ def build_handler(
 
         def do_POST(self) -> None:  # noqa: N802
             length = int(self.headers.get("Content-Length", "0"))
+            if self.path in ("/v1/upload/avatar", "/v1/upload/background"):
+                if length <= 0 or length > MAX_UPLOAD_BYTES:
+                    self._send_json(400, {"error": "invalid_upload_size", "max_bytes": MAX_UPLOAD_BYTES})
+                    return
+                is_avatar = self.path.endswith("/avatar")
+                kind = "avatars" if is_avatar else "backgrounds"
+                allowed = ALLOWED_AVATAR_EXTS if is_avatar else ALLOWED_BG_EXTS
+                raw_name = self.headers.get("X-Filename", "custom.mp4" if is_avatar else "custom_bg.jpg")
+                fname = _safe_filename(raw_name, "custom.mp4" if is_avatar else "custom_bg.jpg")
+                ext = Path(fname).suffix.lower()
+                if ext not in allowed:
+                    self._send_json(400, {"error": "unsupported_extension", "allowed": sorted(allowed)})
+                    return
+                raw_bytes = self.rfile.read(length)
+                dst_dir = uploads_dir / kind
+                dst_dir.mkdir(parents=True, exist_ok=True)
+                dst = dst_dir / fname
+                dst.write_bytes(raw_bytes)
+                url = f"/uploads/{kind}/{fname}"
+                if is_avatar:
+                    prof = _write_profile(
+                        {
+                            "avatar_url": url,
+                            "avatar_path": str(dst),
+                            "avatar_is_video": ext in {".mp4", ".mov", ".webm"},
+                        }
+                    )
+                else:
+                    prof = _write_profile({"background_url": url, "background_path": str(dst)})
+                self._send_json(200, {"ok": True, "url": url, "bytes": len(raw_bytes), "profile": prof})
+                return
+
             raw_body = self.rfile.read(length).decode("utf-8") if length > 0 else "{}"
             try:
                 data = json.loads(raw_body)

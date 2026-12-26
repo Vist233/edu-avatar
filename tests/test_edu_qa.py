@@ -117,41 +117,63 @@ class TestEduQAEngine(unittest.TestCase):
         self.assertTrue(fb.feedback_text)
 
     def test_http_server_contracts_and_sse_streaming(self) -> None:
+        import tempfile
+
         tts = TinyZhTTSAdapter()
-        server = ThreadingHTTPServer(("127.0.0.1", 0), build_handler(self.engine, tts))
-        port = server.server_address[1]
-        t = threading.Thread(target=server.serve_forever, daemon=True)
-        t.start()
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        try:
-            with opener.open(f"http://127.0.0.1:{port}/health", timeout=5) as resp:
-                health = json.loads(resp.read().decode("utf-8"))
-                self.assertEqual(health["status"], "ok")
-                self.assertGreaterEqual(health["items"], 10)
-
-            with opener.open(f"http://127.0.0.1:{port}/", timeout=5) as resp:
-                html = resp.read().decode("utf-8")
-                self.assertIn("edu-avatar", html)
-
-            req = urllib.request.Request(
-                f"http://127.0.0.1:{port}/v1/chat/completions",
-                data=json.dumps(
-                    {
-                        "model": "edu-qa-short",
-                        "stream": True,
-                        "messages": [{"role": "user", "content": "什么是 MCP 协议？"}],
-                    }
-                ).encode("utf-8"),
-                headers={"Content-Type": "application/json"},
-                method="POST",
+        with tempfile.TemporaryDirectory() as tmp_uploads:
+            server = ThreadingHTTPServer(
+                ("127.0.0.1", 0),
+                build_handler(self.engine, tts, uploads_dir=pathlib.Path(tmp_uploads)),
             )
-            with opener.open(req, timeout=5) as resp:
-                body = resp.read().decode("utf-8")
-                self.assertIn("data: [DONE]", body)
-                self.assertIn("chat.completion.chunk", body)
-        finally:
-            server.shutdown()
-            server.server_close()
+            port = server.server_address[1]
+            t = threading.Thread(target=server.serve_forever, daemon=True)
+            t.start()
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            try:
+                with opener.open(f"http://127.0.0.1:{port}/health", timeout=5) as resp:
+                    health = json.loads(resp.read().decode("utf-8"))
+                    self.assertEqual(health["status"], "ok")
+                    self.assertGreaterEqual(health["items"], 10)
+
+                with opener.open(f"http://127.0.0.1:{port}/", timeout=5) as resp:
+                    html = resp.read().decode("utf-8")
+                    self.assertIn("edu-avatar", html)
+
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/v1/chat/completions",
+                    data=json.dumps(
+                        {
+                            "model": "edu-qa-short",
+                            "stream": True,
+                            "messages": [{"role": "user", "content": "什么是 MCP 协议？"}],
+                        }
+                    ).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with opener.open(req, timeout=5) as resp:
+                    body = resp.read().decode("utf-8")
+                    self.assertIn("data: [DONE]", body)
+                    self.assertIn("chat.completion.chunk", body)
+
+                # Verify self-hosted user avatar video upload & profile persistence
+                up_req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/v1/upload/avatar",
+                    data=b"\x00\x00\x00\x18ftypmp42testvideo",
+                    headers={"X-Filename": "my_interviewer.mp4"},
+                    method="POST",
+                )
+                with opener.open(up_req, timeout=5) as resp:
+                    up_body = json.loads(resp.read().decode("utf-8"))
+                    self.assertTrue(up_body["ok"])
+                    self.assertTrue(up_body["profile"]["avatar_is_video"])
+                    self.assertEqual(up_body["url"], "/uploads/avatars/my_interviewer.mp4")
+
+                with opener.open(f"http://127.0.0.1:{port}/uploads/avatars/my_interviewer.mp4", timeout=5) as resp:
+                    self.assertIn(b"ftypmp42", resp.read())
+            finally:
+                server.shutdown()
+                server.server_close()
 
     def test_tiny_zh_tts_synthesis_if_present(self) -> None:
         tts = TinyZhTTSAdapter()
