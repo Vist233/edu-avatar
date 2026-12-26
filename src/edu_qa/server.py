@@ -5,8 +5,11 @@ from __future__ import annotations
 import argparse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
 from pathlib import Path
 import time
+import urllib.error
+import urllib.request
 import uuid
 
 from .engine import EduQAEngine
@@ -51,9 +54,11 @@ def build_handler(
     tts: TinyZhTTSAdapter,
     web_path: Path = DEFAULT_WEB_PATH,
     uploads_dir: Path = DEFAULT_UPLOADS_DIR,
+    remote_lipsync_url: str | None = None,
 ) -> type[BaseHTTPRequestHandler]:
     profile_path = uploads_dir / "active_profile.json"
     onboarding = AvatarOnboardingManager(uploads_dir=uploads_dir)
+    lipsync_url = (remote_lipsync_url or os.environ.get("REMOTE_LIPSYNC_URL", "")).rstrip("/")
 
     def _read_profile() -> dict:
         if profile_path.is_file():
@@ -194,6 +199,8 @@ def build_handler(
                         "deepseek_fallback_configured": bool(engine.llm_client.deepseek_api_key),
                         "deepseek_spent_usd": round(engine.llm_client.spent_usd, 6),
                         "deepseek_budget_usd": engine.llm_client.max_budget_usd,
+                        "remote_lipsync_connected": bool(lipsync_url),
+                        "remote_lipsync_url": lipsync_url or None,
                     },
                 )
                 return
@@ -420,6 +427,35 @@ def build_handler(
                         "follow_up": fb.follow_up,
                     },
                 )
+                return
+
+            if self.path == "/v1/render_lipsync":
+                if not lipsync_url:
+                    self._send_json(503, {"error": "remote_lipsync_not_configured"})
+                    return
+                text = str(data.get("text", "")).strip()
+                if not text:
+                    self._send_json(400, {"error": "empty_text"})
+                    return
+                try:
+                    tts_res = tts.synthesize(text)
+                    req = urllib.request.Request(
+                        url=f"{lipsync_url}/render",
+                        data=tts_res.wav_bytes,
+                        headers={"Content-Type": "audio/wav"},
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(req, timeout=120) as resp:
+                        mp4_bytes = resp.read()
+                except Exception as exc:
+                    self._send_json(502, {"error": "remote_lipsync_failed", "detail": str(exc)})
+                    return
+                self.send_response(200)
+                self._send_cors()
+                self.send_header("Content-Type", "video/mp4")
+                self.send_header("Content-Length", str(len(mp4_bytes)))
+                self.end_headers()
+                self.wfile.write(mp4_bytes)
                 return
 
             if self.path == "/v1/tts":

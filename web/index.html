@@ -262,6 +262,7 @@
     const dotEl = document.getElementById("stateDot");
     const stateTextEl = document.getElementById("stateText");
     let lastAnswerText = "";
+    let remoteLipsyncConnected = false;
 
     function setSpeakingUI(active, label) {
       stageEl.classList.toggle("speaking", active);
@@ -345,7 +346,44 @@
 
     async function playLipSyncOrAudio(itemId, length, text) {
       stopAllPlayback();
-      // If a pre-rendered real-human MuseTalk MP4 exists for this item, play it directly
+      // 1. If a pre-rendered real-human MuseTalk MP4 exists for this preset item, play it instantly
+      if (itemId && !remoteLipsyncConnected) {
+        const videoUrl = `${apiBase}/videos/${itemId}_${length}.mp4`;
+        try {
+          const head = await fetch(videoUrl, { method: "HEAD" });
+          if (head.ok) {
+            imgEl.classList.add("hidden");
+            videoEl.classList.remove("hidden");
+            videoEl.muted = false;
+            videoEl.loop = false;
+            videoEl.src = videoUrl;
+            await videoEl.play();
+            return;
+          }
+        } catch (_) {}
+      }
+      // 2. If remote Colab T4 GPU lip-sync worker is connected, render live real-human MP4 for ANY manual question!
+      if (remoteLipsyncConnected && text) {
+        setSpeakingUI(true, "Colab T4 实时合成真人口型中...");
+        try {
+          const resp = await fetch(`${apiBase}/v1/render_lipsync`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ text })
+          });
+          if (resp.ok) {
+            const blob = await resp.blob();
+            imgEl.classList.add("hidden");
+            videoEl.classList.remove("hidden");
+            videoEl.muted = false;
+            videoEl.loop = false;
+            videoEl.src = URL.createObjectURL(blob);
+            await videoEl.play();
+            return;
+          }
+        } catch (_) {}
+      }
+      // 3. Fallback: play cached MP4 if available, else synthesize live audio via tiny-zh-tts
       if (itemId) {
         const videoUrl = `${apiBase}/videos/${itemId}_${length}.mp4`;
         try {
@@ -353,13 +391,14 @@
           if (head.ok) {
             imgEl.classList.add("hidden");
             videoEl.classList.remove("hidden");
+            videoEl.muted = false;
+            videoEl.loop = false;
             videoEl.src = videoUrl;
             await videoEl.play();
             return;
           }
         } catch (_) {}
       }
-      // Otherwise synthesize live audio via tiny-zh-tts
       if (!text) return;
       const resp = await fetch(`${apiBase}/v1/tts`, {
         method: "POST",
@@ -379,8 +418,11 @@
         hp.textContent = `服务在线 · ${h.items} 道面试题`;
         hp.classList.add("ok");
         const tp = document.getElementById("ttsPill");
-        tp.textContent = h.tts_available ? "TTS: tiny-zh-tts 就绪" : "TTS: 未检测到本地模型";
-        if (h.tts_available) tp.classList.add("ok");
+        remoteLipsyncConnected = Boolean(h.remote_lipsync_connected);
+        tp.textContent = remoteLipsyncConnected
+          ? "TTS + Colab T4 实时口型已连接"
+          : (h.tts_available ? "TTS: tiny-zh-tts 就绪" : "TTS: 未检测到本地模型");
+        if (h.tts_available || remoteLipsyncConnected) tp.classList.add("ok");
         document.getElementById("budgetPill").textContent =
           `DeepSeek 兜底预算: $${h.deepseek_spent_usd.toFixed(4)} / $${h.deepseek_budget_usd.toFixed(2)}`;
       } catch (_) {
