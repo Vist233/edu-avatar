@@ -109,45 +109,55 @@ def main() -> None:
         ])
         cf_bin.chmod(0o755)
 
-    # Stop any previous instances cleanly
-    subprocess.run(["pkill", "-f", "realtime_gpu_worker.py"], stderr=subprocess.DEVNULL)
+    # Reuse already-running warmed GPU worker if healthy with real lip-sync
+    worker_health = None
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:8095/health", timeout=2) as r:
+            h = json.loads(r.read().decode())
+            if h.get("status") == "ok" and h.get("lipsync_real") is True:
+                worker_health = h
+                print("[deploy] Reusing warmed GPU worker:", json.dumps(worker_health), flush=True)
+    except Exception:
+        pass
+
     subprocess.run(["pkill", "-f", "edu_qa.server"], stderr=subprocess.DEVNULL)
     subprocess.run(["pkill", "-f", "cloudflared"], stderr=subprocess.DEVNULL)
     time.sleep(1)
 
-    # 7. Start REAL Wav2Lip-GAN FP16 + Pre-Cached RVM worker on :8095
-    worker_log = Path("/content/gpu_worker.log")
-    w_fh = worker_log.open("w", encoding="utf-8")
-    w_proc = subprocess.Popen(
-        [
-            sys.executable,
-            str(repo_dir / "scripts" / "realtime_gpu_worker.py"),
-            "--host", "127.0.0.1",
-            "--port", "8095",
-            "--idle-video", "/content/idle_real.mp4",
-            "--bg-image", str(bg_path),
-            "--wav2lip-dir", str(w2l_dir),
-            "--wav2lip-checkpoint", str(ckpt_path),
-            "--max-idle-frames", "125",
-        ],
-        stdout=w_fh,
-        stderr=subprocess.STDOUT,
-        start_new_session=True,
-    )
+    if worker_health is None:
+        subprocess.run(["pkill", "-f", "realtime_gpu_worker.py"], stderr=subprocess.DEVNULL)
+        time.sleep(1)
+        worker_log = Path("/content/gpu_worker.log")
+        w_fh = worker_log.open("w", encoding="utf-8")
+        w_proc = subprocess.Popen(
+            [
+                sys.executable,
+                str(repo_dir / "scripts" / "realtime_gpu_worker.py"),
+                "--host", "127.0.0.1",
+                "--port", "8095",
+                "--idle-video", "/content/idle_real.mp4",
+                "--bg-image", str(bg_path),
+                "--wav2lip-dir", str(w2l_dir),
+                "--wav2lip-checkpoint", str(ckpt_path),
+                "--max-idle-frames", "125",
+            ],
+            stdout=w_fh,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
 
-    worker_health = None
-    for _ in range(240):
-        if w_proc.poll() is not None:
-            w_fh.flush()
-            raise RuntimeError(f"GPU worker exited early:\n{worker_log.read_text()[-2000:]}")
-        try:
-            with urllib.request.urlopen("http://127.0.0.1:8095/health", timeout=2) as r:
-                worker_health = json.loads(r.read().decode())
-                break
-        except Exception:
-            time.sleep(0.5)
-    assert worker_health and worker_health.get("lipsync_real") is True, f"Worker failed: {worker_health}"
-    print("[deploy] GPU worker READY:", json.dumps(worker_health), flush=True)
+        for _ in range(240):
+            if w_proc.poll() is not None:
+                w_fh.flush()
+                raise RuntimeError(f"GPU worker exited early:\n{worker_log.read_text()[-2000:]}")
+            try:
+                with urllib.request.urlopen("http://127.0.0.1:8095/health", timeout=2) as r:
+                    worker_health = json.loads(r.read().decode())
+                    break
+            except Exception:
+                time.sleep(0.5)
+        assert worker_health and worker_health.get("lipsync_real") is True, f"Worker failed: {worker_health}"
+        print("[deploy] GPU worker READY:", json.dumps(worker_health), flush=True)
 
     # Also seed default idle video into uploads so the browser stage immediately shows the real human video
     uploads_av = repo_dir / "uploads" / "avatars"
@@ -179,7 +189,6 @@ def main() -> None:
             sys.executable, "-m", "edu_qa.server",
             "--host", "127.0.0.1",
             "--port", "8090",
-            "--remote-lipsync-url", "http://127.0.0.1:8095",
         ],
         cwd=str(repo_dir),
         env=srv_env,
