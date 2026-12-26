@@ -100,7 +100,7 @@ def _detect_video_encoder() -> list[str]:
             return ["-c:v", "h264_nvenc", "-preset", "p1", "-tune", "ll", "-b:v", "1800k"]
     except Exception:
         pass
-    return ["-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-crf", "23"]
+    return ["-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-crf", "24", "-threads", "0"]
 
 
 def encode_frames_with_wav(
@@ -364,13 +364,23 @@ class Wav2LipFP16Engine:
         ]
         self.face_precompute_ms = round((time.perf_counter() - t0) * 1000.0, 1)
 
-        # 3. Warm up CUDA kernels so first user request is already fast
+        # 3. Warm up CUDA kernels + librosa/numba melspectrogram so first request has 0 cold-start
         dummy_img = torch.zeros((4, 6, 96, 96), device=self.device, dtype=torch.float16 if self.use_fp16 else torch.float32)
         dummy_mel = torch.zeros((4, 1, 80, 16), device=self.device, dtype=torch.float16 if self.use_fp16 else torch.float32)
         with torch.no_grad():
             _ = self.model(dummy_mel, dummy_img)
         if self.device.type == "cuda":
             torch.cuda.synchronize()
+        warm_buf = io.BytesIO()
+        with wave.open(warm_buf, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(16000)
+            wf.writeframes(b"\x01\x00" * 8000)
+        try:
+            self.synthesize_frames(idle_frames[:15], warm_buf.getvalue())
+        except Exception:
+            pass
 
     def synthesize_frames(self, idle_frames: list[np.ndarray], wav_bytes: bytes) -> tuple[list[np.ndarray], float]:
         import torch
@@ -555,10 +565,27 @@ def main() -> None:
 
     compositor = PreCachedRVMCompositor()
     precompute_ms = 0.0
+    frames_lock = threading.Lock()
+    active_idle_frames = list(frames)
+
+    def _refresh_composited_idle() -> None:
+        nonlocal active_idle_frames
+        if compositor.bg_bgr is not None and compositor.alphas:
+            comp, _ = compositor.apply_to_frames(frames)
+            with frames_lock:
+                active_idle_frames = comp
+        else:
+            with frames_lock:
+                active_idle_frames = list(frames)
+
+    def _set_background_and_refresh(bg_path: Path) -> None:
+        compositor.set_background(bg_path)
+        _refresh_composited_idle()
+
     if not args.no_rvm:
         precompute_ms = compositor.precompute_alphas(frames)
         if args.bg_image:
-            compositor.set_background(Path(args.bg_image))
+            _set_background_and_refresh(Path(args.bg_image))
 
     lipsync_engine: Wav2LipFP16Engine | None = None
     if args.wav2lip_dir and args.wav2lip_checkpoint:
@@ -579,9 +606,9 @@ def main() -> None:
         wf.setframerate(16000)
         wf.writeframes(b"\x00\x00" * 3200)
     try:
-        encode_frames_with_wav(frames[:5], buf.getvalue(), fps=25, encoder_args=encoder_args)
+        encode_frames_with_wav(active_idle_frames[:5], buf.getvalue(), fps=25, encoder_args=encoder_args)
     except Exception:
-        encoder_args = ["-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-crf", "23"]
+        encoder_args = ["-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-crf", "24", "-threads", "0"]
 
     def _status() -> dict:
         return {
@@ -593,31 +620,33 @@ def main() -> None:
             "engine": "wav2lip-gan-fp16" if lipsync_engine else "passthrough_rvm_only",
             "lipsync_real": lipsync_engine is not None,
             "video_encoder": encoder_args[1],
+            "precomposited_bg": True,
         }
 
     def _render(wav_bytes: bytes) -> tuple[bytes, dict]:
         t0 = time.perf_counter()
         duration_sec = parse_wav_duration_sec(wav_bytes)
+        with frames_lock:
+            base_frames = active_idle_frames
         if lipsync_engine is not None:
-            lip_frames, infer_ms = lipsync_engine.synthesize_frames(frames, wav_bytes)
+            out_frames, infer_ms = lipsync_engine.synthesize_frames(base_frames, wav_bytes)
             engine_name = "wav2lip-gan-fp16"
             lipsync_real = True
         else:
             n_frames = max(1, int(round(duration_sec * 25.0)))
-            lip_frames = [frames[i % len(frames)] for i in range(n_frames)]
+            out_frames = [base_frames[i % len(base_frames)] for i in range(n_frames)]
             infer_ms = 0.0
             engine_name = "passthrough_rvm_only"
             lipsync_real = False
 
-        comp_frames, comp_ms = compositor.apply_to_frames(lip_frames)
-        mp4 = encode_frames_with_wav(comp_frames, wav_bytes, fps=25, encoder_args=encoder_args)
+        mp4 = encode_frames_with_wav(out_frames, wav_bytes, fps=25, encoder_args=encoder_args)
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
-        fps = round(len(comp_frames) / max(elapsed_ms / 1000.0, 1e-3), 1)
+        fps = round(len(out_frames) / max(elapsed_ms / 1000.0, 1e-3), 1)
         return mp4, {
             "fps": fps,
             "elapsed_ms": elapsed_ms,
             "infer_ms": infer_ms,
-            "comp_ms": comp_ms,
+            "comp_ms": 0.0,
             "duration_sec": round(duration_sec, 2),
             "engine": engine_name,
             "lipsync_real": lipsync_real,
@@ -625,7 +654,7 @@ def main() -> None:
 
     server = ThreadingHTTPServer(
         (args.host, args.port),
-        build_worker_handler(_render, _status, compositor.set_background),
+        build_worker_handler(_render, _status, _set_background_and_refresh),
     )
     print(f"realtime_gpu_worker listening on http://{args.host}:{args.port} ({_status()})", flush=True)
     try:
