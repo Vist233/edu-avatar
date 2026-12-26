@@ -456,10 +456,12 @@ class Wav2LipFP16Engine:
         return out_frames, infer_ms
 
 
-def build_worker_handler(render_fn, status_fn, set_bg_fn, max_concurrent_renders: int = 1):
+def build_worker_handler(render_fn, status_fn, set_bg_fn, set_avatar_fn=None, max_concurrent_renders: int = 1):
     render_sem = threading.Semaphore(max(1, max_concurrent_renders))
 
     class WorkerHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
         def setup(self) -> None:
             super().setup()
             try:
@@ -489,7 +491,8 @@ def build_worker_handler(render_fn, status_fn, set_bg_fn, max_concurrent_renders
             except ValueError:
                 self._send_json(400, {"error": "invalid_content_length"})
                 return
-            if length <= 0 or length > MAX_PAYLOAD_BYTES:
+            max_limit = 80 * 1024 * 1024 if path == "/set_avatar" else MAX_PAYLOAD_BYTES
+            if length <= 0 or length > max_limit:
                 self._send_json(400, {"error": "invalid_payload_size"})
                 return
             raw = self.rfile.read(length)
@@ -533,12 +536,79 @@ def build_worker_handler(render_fn, status_fn, set_bg_fn, max_concurrent_renders
                 self._send_json(200, {"ok": True})
                 return
 
+            if path == "/set_avatar":
+                if set_avatar_fn is None:
+                    self._send_json(501, {"error": "set_avatar_not_supported"})
+                    return
+                fname = self.headers.get("X-Filename", "avatar.mp4")
+                ext = Path(fname).suffix.lower()
+                if ext not in {".mp4", ".mov", ".webm", ".jpg", ".jpeg", ".png"}:
+                    ext = ".mp4"
+                fd, tmp_name = tempfile.mkstemp(suffix=ext)
+                tmp_path = Path(tmp_name)
+                try:
+                    with os.fdopen(fd, "wb") as tf:
+                        tf.write(raw)
+                    with render_sem:
+                        info = set_avatar_fn(tmp_path)
+                except Exception as exc:
+                    self._send_json(422, {"error": "invalid_avatar", "detail": str(exc)})
+                    return
+                finally:
+                    tmp_path.unlink(missing_ok=True)
+                self._send_json(200, {"ok": True, **(info or {})})
+                return
+
             self._send_json(404, {"error": "not_found"})
 
         def log_message(self, format: str, *args) -> None:  # noqa: A002
             return
 
     return WorkerHandler
+
+
+def _load_avatar_frames(src_path: Path, max_idle_frames: int = 125, max_dim: int = 448) -> list[np.ndarray]:
+    """Load an MP4/MOV/WEBM video or single JPG/PNG photo into a resized 25fps ping-pong frame list."""
+    ext = src_path.suffix.lower()
+    frames: list[np.ndarray] = []
+    if ext in {".jpg", ".jpeg", ".png", ".webp"}:
+        img = cv2.imread(str(src_path))
+        if img is None:
+            raise ValueError(f"Could not decode avatar image: {src_path}")
+        if max_dim > 0:
+            fh, fw = img.shape[:2]
+            longest = max(fh, fw)
+            if longest > max_dim:
+                scale = max_dim / float(longest)
+                nw = max(2, int(round(fw * scale)) // 2 * 2)
+                nh = max(2, int(round(fh * scale)) // 2 * 2)
+                img = cv2.resize(img, (nw, nh), interpolation=cv2.INTER_AREA)
+        # Create a 50-frame subtle breathing loop from a single photo
+        frames = [img.copy() for _ in range(50)]
+        return frames
+
+    cap = cv2.VideoCapture(str(src_path))
+    while True:
+        ok, fr = cap.read()
+        if not ok:
+            break
+        if max_dim > 0:
+            fh, fw = fr.shape[:2]
+            longest = max(fh, fw)
+            if longest > max_dim:
+                scale = max_dim / float(longest)
+                nw = max(2, int(round(fw * scale)) // 2 * 2)
+                nh = max(2, int(round(fh * scale)) // 2 * 2)
+                fr = cv2.resize(fr, (nw, nh), interpolation=cv2.INTER_AREA)
+        frames.append(fr)
+        if max_idle_frames > 0 and len(frames) >= max_idle_frames:
+            break
+    cap.release()
+    if not frames:
+        raise ValueError(f"Could not decode frames from {src_path}")
+    if len(frames) >= 10:
+        frames = frames + frames[-2:0:-1]
+    return frames
 
 
 def main() -> None:
@@ -549,40 +619,18 @@ def main() -> None:
     parser.add_argument("--bg-image", default="", help="Optional real office background image")
     parser.add_argument("--wav2lip-dir", default="", help="Path to Wav2Lip repo for real GPU lip-sync")
     parser.add_argument("--wav2lip-checkpoint", default="", help="Path to wav2lip_gan.pth")
-    parser.add_argument("--max-idle-frames", type=int, default=150, help="Cap idle frames for fast startup (default 6s @ 25fps)")
-    parser.add_argument("--max-dim", type=int, default=512, help="Resize longer frame edge to <= max-dim for fast realtime encoding (0 to keep original)")
+    parser.add_argument("--max-idle-frames", type=int, default=100, help="Cap idle frames for fast startup")
+    parser.add_argument("--max-dim", type=int, default=448, help="Resize longer frame edge to <= max-dim for fast realtime encoding (0 to keep original)")
     parser.add_argument("--no-rvm", action="store_true", help="Disable RVM background matting precomputation")
     args = parser.parse_args()
 
-    cap = cv2.VideoCapture(args.idle_video)
-    frames: list[np.ndarray] = []
-    while True:
-        ok, fr = cap.read()
-        if not ok:
-            break
-        if args.max_dim > 0:
-            fh, fw = fr.shape[:2]
-            longest = max(fh, fw)
-            if longest > args.max_dim:
-                scale = args.max_dim / float(longest)
-                nw = max(2, int(round(fw * scale)) // 2 * 2)
-                nh = max(2, int(round(fh * scale)) // 2 * 2)
-                fr = cv2.resize(fr, (nw, nh), interpolation=cv2.INTER_AREA)
-        frames.append(fr)
-        if args.max_idle_frames > 0 and len(frames) >= args.max_idle_frames:
-            break
-    cap.release()
-    if not frames:
-        raise RuntimeError(f"Could not decode frames from {args.idle_video}")
-
-    # Ping-pong loop for seamless continuous idle motion
-    if len(frames) >= 10:
-        frames = frames + frames[-2:0:-1]
+    frames = _load_avatar_frames(Path(args.idle_video), max_idle_frames=args.max_idle_frames, max_dim=args.max_dim)
 
     compositor = PreCachedRVMCompositor()
     precompute_ms = 0.0
     frames_lock = threading.Lock()
     active_idle_frames = list(frames)
+    current_bg_path: Path | None = Path(args.bg_image) if args.bg_image else None
 
     def _refresh_composited_idle() -> None:
         nonlocal active_idle_frames
@@ -595,13 +643,18 @@ def main() -> None:
                 active_idle_frames = list(frames)
 
     def _set_background_and_refresh(bg_path: Path) -> None:
-        compositor.set_background(bg_path)
+        nonlocal current_bg_path
+        # Persist background copy so later /set_avatar preserves the active background
+        saved_bg = Path(tempfile.gettempdir()) / "edu_worker_active_bg.jpg"
+        saved_bg.write_bytes(bg_path.read_bytes())
+        current_bg_path = saved_bg
+        compositor.set_background(saved_bg)
         _refresh_composited_idle()
 
     if not args.no_rvm:
         precompute_ms = compositor.precompute_alphas(frames)
-        if args.bg_image:
-            _set_background_and_refresh(Path(args.bg_image))
+        if current_bg_path and current_bg_path.is_file():
+            _set_background_and_refresh(current_bg_path)
 
     lipsync_engine: Wav2LipFP16Engine | None = None
     if args.wav2lip_dir and args.wav2lip_checkpoint:
@@ -611,6 +664,29 @@ def main() -> None:
             idle_frames=frames,
             fps=25,
         )
+
+    def _set_avatar_and_refresh(avatar_path: Path) -> dict:
+        nonlocal frames, precompute_ms, lipsync_engine
+        new_frames = _load_avatar_frames(avatar_path, max_idle_frames=args.max_idle_frames, max_dim=args.max_dim)
+        if not args.no_rvm:
+            precompute_ms = compositor.precompute_alphas(new_frames)
+            if current_bg_path and current_bg_path.is_file():
+                compositor.set_background(current_bg_path)
+        if args.wav2lip_dir and args.wav2lip_checkpoint:
+            lipsync_engine = Wav2LipFP16Engine(
+                wav2lip_dir=Path(args.wav2lip_dir),
+                checkpoint_path=Path(args.wav2lip_checkpoint),
+                idle_frames=new_frames,
+                fps=25,
+            )
+        frames = new_frames
+        _refresh_composited_idle()
+        return {
+            "idle_frames": len(frames),
+            "frame_size": f"{frames[0].shape[1]}x{frames[0].shape[0]}",
+            "rvm_precompute_ms": precompute_ms,
+            "face_precompute_ms": lipsync_engine.face_precompute_ms if lipsync_engine else 0.0,
+        }
 
     encoder_args = _detect_video_encoder()
 
@@ -671,7 +747,7 @@ def main() -> None:
 
     server = ThreadingHTTPServer(
         (args.host, args.port),
-        build_worker_handler(_render, _status, _set_background_and_refresh),
+        build_worker_handler(_render, _status, _set_background_and_refresh, set_avatar_fn=_set_avatar_and_refresh),
     )
     print(f"realtime_gpu_worker listening on http://{args.host}:{args.port} ({_status()})", flush=True)
     try:

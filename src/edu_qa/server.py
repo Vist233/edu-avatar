@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import argparse
+import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import io
 import json
 import os
 from pathlib import Path
 import shutil
+import ssl
 import tempfile
 import threading
 import time
@@ -15,6 +18,9 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+import wave
+
+import numpy as np
 
 from .asr import ALLOWED_AUDIO_EXTS, ASRAdapter, MAX_AUDIO_BYTES
 from .engine import EduQAEngine
@@ -34,6 +40,110 @@ ALLOWED_BG_EXTS = {".jpg", ".jpeg", ".png", ".webp"}
 MAX_UPLOAD_BYTES = 100 * 1024 * 1024
 MAX_JSON_BYTES = 2 * 1024 * 1024  # 2 MB cap for JSON API bodies
 SOCKET_TIMEOUT_SEC = 30.0
+
+PRESET_BACKGROUNDS: dict[str, dict[str, str]] = {
+    "office": {
+        "name": "现代极简办公室",
+        "url": "https://images.unsplash.com/photo-1497366216548-37526070297c?w=1024&q=85",
+    },
+    "boardroom": {
+        "name": "玻璃会议室",
+        "url": "https://images.unsplash.com/photo-1497366811353-6870744d04b2?w=1024&q=85",
+    },
+    "study": {
+        "name": "暖光书房",
+        "url": "https://images.unsplash.com/photo-1524758631624-e2822e304c36?w=1024&q=85",
+    },
+}
+
+
+def _downsample_wav_to_16k(wav_bytes: bytes) -> bytes:
+    """Downsample 24kHz/48kHz PCM WAV to 16kHz mono to cut tunnel upload size by ~33%."""
+    try:
+        with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
+            ch = wf.getnchannels()
+            sw = wf.getsampwidth()
+            sr = wf.getframerate()
+            frames = wf.readframes(wf.getnframes())
+        if sw != 2 or sr <= 16000:
+            return wav_bytes
+        arr = np.frombuffer(frames, dtype=np.int16).astype(np.float32)
+        if ch > 1:
+            arr = arr.reshape(-1, ch).mean(axis=1)
+        new_len = max(1, int(round(len(arr) * 16000.0 / sr)))
+        x_old = np.linspace(0.0, 1.0, len(arr), endpoint=False)
+        x_new = np.linspace(0.0, 1.0, new_len, endpoint=False)
+        resampled = np.interp(x_new, x_old, arr).clip(-32768, 32767).astype(np.int16)
+        out = io.BytesIO()
+        with wave.open(out, "wb") as out_wf:
+            out_wf.setnchannels(1)
+            out_wf.setsampwidth(2)
+            out_wf.setframerate(16000)
+            out_wf.writeframes(resampled.tobytes())
+        return out.getvalue()
+    except Exception:
+        return wav_bytes
+
+
+class _KeepAliveGPUClient:
+    """Thread-safe HTTP/1.1 Keep-Alive client for low-latency remote GPU worker calls."""
+
+    def __init__(self, base_url: str) -> None:
+        self.base_url = base_url.rstrip("/")
+        parsed = urllib.parse.urlsplit(self.base_url)
+        self.scheme = parsed.scheme or "http"
+        self.host = parsed.hostname or "127.0.0.1"
+        self.port = parsed.port or (443 if self.scheme == "https" else 80)
+        self.is_local = self.host in {"127.0.0.1", "localhost"}
+        self._lock = threading.Lock()
+        self._conn: http.client.HTTPConnection | None = None
+
+    def _get_conn(self, timeout: float) -> http.client.HTTPConnection:
+        if self._conn is None:
+            if self.scheme == "https":
+                self._conn = http.client.HTTPSConnection(
+                    self.host, self.port, timeout=timeout, context=ssl.create_default_context()
+                )
+            else:
+                self._conn = http.client.HTTPConnection(self.host, self.port, timeout=timeout)
+        else:
+            self._conn.timeout = timeout
+        return self._conn
+
+    def post(self, path: str, data: bytes, headers: dict[str, str], timeout: float = 60.0) -> tuple[int, dict[str, str], bytes]:
+        # If non-local and proxy env is configured, fall back to urllib so system proxy works seamlessly
+        has_proxy = bool(os.environ.get("https_proxy") or os.environ.get("HTTPS_PROXY") or os.environ.get("all_proxy") or os.environ.get("ALL_PROXY"))
+        if not self.is_local and has_proxy:
+            req = urllib.request.Request(url=f"{self.base_url}{path}", data=data, headers=headers, method="POST")
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return resp.status, dict(resp.headers.items()), resp.read()
+
+        req_headers = {"Connection": "keep-alive", "Content-Length": str(len(data)), **headers}
+        with self._lock:
+            for attempt in range(2):
+                try:
+                    conn = self._get_conn(timeout)
+                    conn.request("POST", path, body=data, headers=req_headers)
+                    resp = conn.getresponse()
+                    body = resp.read()
+                    hdrs = dict(resp.getheaders())
+                    if resp.will_close:
+                        try:
+                            conn.close()
+                        except Exception:
+                            pass
+                        self._conn = None
+                    return resp.status, hdrs, body
+                except Exception:
+                    if self._conn is not None:
+                        try:
+                            self._conn.close()
+                        except Exception:
+                            pass
+                        self._conn = None
+                    if attempt == 1:
+                        raise
+            raise RuntimeError("GPU worker request failed")
 
 
 def _safe_filename(raw_name: str, fallback: str) -> str:
@@ -68,6 +178,35 @@ def build_handler(
     onboarding = AvatarOnboardingManager(uploads_dir=uploads_dir)
     asr_adapter = asr if asr is not None else ASRAdapter()
     lipsync_url = (remote_lipsync_url or os.environ.get("REMOTE_LIPSYNC_URL", "")).rstrip("/")
+    gpu_client = _KeepAliveGPUClient(lipsync_url) if lipsync_url else None
+
+    def _sync_gpu_avatar(avatar_file: Path, filename: str) -> bool:
+        if gpu_client is None or not avatar_file.is_file():
+            return False
+        try:
+            status, _, _ = gpu_client.post(
+                "/set_avatar",
+                avatar_file.read_bytes(),
+                {"Content-Type": "application/octet-stream", "X-Filename": filename},
+                timeout=120.0,
+            )
+            return status == 200
+        except Exception:
+            return False
+
+    def _sync_gpu_background(bg_bytes: bytes) -> bool:
+        if gpu_client is None:
+            return False
+        try:
+            status, _, _ = gpu_client.post(
+                "/set_background",
+                bg_bytes,
+                {"Content-Type": "image/jpeg"},
+                timeout=20.0,
+            )
+            return status == 200
+        except Exception:
+            return False
 
     def _public_profile(prof: dict) -> dict:
         return {k: v for k, v in prof.items() if not k.endswith("_path")}
@@ -366,7 +505,11 @@ def build_handler(
                             "driver_mode": asset.driver_mode,
                         }
                     )
-                    self._send_json(200, {"ok": True, "asset": asset.__dict__, "profile": _public_profile(prof)})
+                    gpu_synced = _sync_gpu_avatar(Path(asset.idle_loop_path), f"{asset.avatar_id}.mp4")
+                    self._send_json(
+                        200,
+                        {"ok": True, "gpu_synced": gpu_synced, "asset": asset.__dict__, "profile": _public_profile(prof)},
+                    )
                     return
                 if is_avatar:
                     prof = _write_profile(
@@ -376,22 +519,14 @@ def build_handler(
                             "avatar_is_video": ext in {".mp4", ".mov", ".webm"},
                         }
                     )
+                    gpu_synced = _sync_gpu_avatar(dst, fname)
                 else:
                     prof = _write_profile({"background_url": url, "background_path": str(dst)})
-                    if lipsync_url:
-                        try:
-                            bg_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-                            bg_req = urllib.request.Request(
-                                url=f"{lipsync_url}/set_background",
-                                data=raw_bytes,
-                                headers={"Content-Type": "image/jpeg"},
-                                method="POST",
-                            )
-                            with bg_opener.open(bg_req, timeout=10):
-                                pass
-                        except Exception:
-                            pass
-                self._send_json(200, {"ok": True, "url": url, "bytes": len(raw_bytes), "profile": _public_profile(prof)})
+                    gpu_synced = _sync_gpu_background(raw_bytes)
+                self._send_json(
+                    200,
+                    {"ok": True, "gpu_synced": gpu_synced, "url": url, "bytes": len(raw_bytes), "profile": _public_profile(prof)},
+                )
                 return
 
             if length > MAX_JSON_BYTES:
@@ -588,8 +723,32 @@ def build_handler(
                 )
                 return
 
+            if req_path == "/v1/preset_background":
+                preset_id = str(data.get("preset", "")).strip()
+                if preset_id not in PRESET_BACKGROUNDS:
+                    self._send_json(400, {"error": "unknown_preset", "available": sorted(PRESET_BACKGROUNDS.keys())})
+                    return
+                bg_dir = uploads_dir / "backgrounds"
+                bg_dir.mkdir(parents=True, exist_ok=True)
+                bg_file = bg_dir / f"preset_{preset_id}.jpg"
+                try:
+                    if not bg_file.is_file() or bg_file.stat().st_size < 1024:
+                        urllib.request.urlretrieve(PRESET_BACKGROUNDS[preset_id]["url"], str(bg_file))
+                    bg_bytes = bg_file.read_bytes()
+                except Exception as exc:
+                    self._send_json(502, {"error": "preset_download_failed", "detail": str(exc)})
+                    return
+                url = f"/uploads/backgrounds/preset_{preset_id}.jpg"
+                prof = _write_profile({"background_url": url, "background_path": str(bg_file), "background_preset": preset_id})
+                gpu_synced = _sync_gpu_background(bg_bytes)
+                self._send_json(
+                    200,
+                    {"ok": True, "preset": preset_id, "name": PRESET_BACKGROUNDS[preset_id]["name"], "url": url, "gpu_synced": gpu_synced, "profile": _public_profile(prof)},
+                )
+                return
+
             if req_path == "/v1/render_lipsync":
-                if not lipsync_url:
+                if gpu_client is None:
                     self._send_json(503, {"error": "remote_lipsync_not_configured"})
                     return
                 text = str(data.get("text", "")).strip()
@@ -598,19 +757,19 @@ def build_handler(
                     return
                 try:
                     tts_res = tts.synthesize(text)
-                    local_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-                    req = urllib.request.Request(
-                        url=f"{lipsync_url}/render_chunk",
-                        data=tts_res.wav_bytes,
-                        headers={"Content-Type": "audio/wav"},
-                        method="POST",
+                    wav_16k = _downsample_wav_to_16k(tts_res.wav_bytes)
+                    status, hdrs, mp4_bytes = gpu_client.post(
+                        "/render_chunk",
+                        wav_16k,
+                        {"Content-Type": "audio/wav"},
+                        timeout=60.0,
                     )
-                    with local_opener.open(req, timeout=60) as resp:
-                        mp4_bytes = resp.read()
-                        render_fps = resp.headers.get("X-Render-FPS", "")
-                        render_ms = resp.headers.get("X-Render-Ms", "")
-                        render_engine = resp.headers.get("X-Engine", "")
-                        lipsync_real = resp.headers.get("X-LipSync-Real", "false")
+                    if status != 200:
+                        raise RuntimeError(f"GPU worker returned HTTP {status}")
+                    render_fps = hdrs.get("X-Render-FPS", "")
+                    render_ms = hdrs.get("X-Render-Ms", "")
+                    render_engine = hdrs.get("X-Engine", "")
+                    lipsync_real = hdrs.get("X-LipSync-Real", "false")
                 except Exception as exc:
                     self._send_json(502, {"error": "remote_lipsync_failed", "detail": str(exc)})
                     return
