@@ -560,7 +560,8 @@ def build_worker_handler(
                 try:
                     with os.fdopen(fd, "wb") as tf:
                         tf.write(raw)
-                    set_bg_fn(tmp_path)
+                    with render_sem:
+                        set_bg_fn(tmp_path)
                 except Exception as exc:
                     self._send_json(422, {"error": "invalid_background", "detail": str(exc)})
                     return
@@ -664,25 +665,35 @@ def main() -> None:
     frames_lock = threading.Lock()
     active_idle_frames = list(frames)
     cached_idle_mp4: bytes | None = None
+    idle_generation = 0
     current_bg_path: Path | None = Path(args.bg_image) if args.bg_image else None
 
     def _refresh_composited_idle() -> None:
-        nonlocal active_idle_frames, cached_idle_mp4
+        nonlocal active_idle_frames, cached_idle_mp4, idle_generation
         if compositor.bg_bgr is not None and compositor.alphas:
             comp, _ = compositor.apply_to_frames(frames)
             with frames_lock:
                 active_idle_frames = comp
                 cached_idle_mp4 = None
+                idle_generation += 1
         else:
             with frames_lock:
                 active_idle_frames = list(frames)
                 cached_idle_mp4 = None
+                idle_generation += 1
 
     def _set_background_and_refresh(bg_path: Path) -> None:
         nonlocal current_bg_path
-        # Persist background copy so later /set_avatar preserves the active background
-        saved_bg = Path(tempfile.gettempdir()) / "edu_worker_active_bg.jpg"
-        saved_bg.write_bytes(bg_path.read_bytes())
+        tmp_dir = Path(tempfile.gettempdir())
+        saved_bg = tmp_dir / "edu_worker_active_bg.jpg"
+        fd, tmp_part = tempfile.mkstemp(dir=str(tmp_dir), suffix=".bg.tmp")
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(bg_path.read_bytes())
+            os.replace(tmp_part, saved_bg)
+        except BaseException:
+            Path(tmp_part).unlink(missing_ok=True)
+            raise
         current_bg_path = saved_bg
         compositor.set_background(saved_bg)
         _refresh_composited_idle()
@@ -702,21 +713,36 @@ def main() -> None:
         )
 
     def _set_avatar_and_refresh(avatar_path: Path) -> dict:
-        nonlocal frames, precompute_ms, lipsync_engine
+        nonlocal frames, precompute_ms, lipsync_engine, compositor, active_idle_frames, cached_idle_mp4, idle_generation
+        # Stage all heavy/fallible steps into local objects before committing (atomic swap on success)
         new_frames = _load_avatar_frames(avatar_path, max_idle_frames=args.max_idle_frames, max_dim=args.max_dim)
-        if not args.no_rvm:
-            precompute_ms = compositor.precompute_alphas(new_frames)
-            if current_bg_path and current_bg_path.is_file():
-                compositor.set_background(current_bg_path)
+        new_engine = None
         if args.wav2lip_dir and args.wav2lip_checkpoint:
-            lipsync_engine = Wav2LipFP16Engine(
+            new_engine = Wav2LipFP16Engine(
                 wav2lip_dir=Path(args.wav2lip_dir),
                 checkpoint_path=Path(args.wav2lip_checkpoint),
                 idle_frames=new_frames,
                 fps=25,
             )
-        frames = new_frames
-        _refresh_composited_idle()
+        new_compositor = PreCachedRVMCompositor()
+        new_precompute_ms = 0.0
+        new_active_idle = list(new_frames)
+        if not args.no_rvm:
+            new_precompute_ms = new_compositor.precompute_alphas(new_frames)
+            if current_bg_path and current_bg_path.is_file():
+                new_compositor.set_background(current_bg_path)
+                new_active_idle, _ = new_compositor.apply_to_frames(new_frames)
+
+        # Atomic commit only after all fallible steps succeed
+        with frames_lock:
+            frames = new_frames
+            compositor = new_compositor
+            precompute_ms = new_precompute_ms
+            if new_engine is not None:
+                lipsync_engine = new_engine
+            active_idle_frames = new_active_idle
+            cached_idle_mp4 = None
+            idle_generation += 1
         return {
             "idle_frames": len(frames),
             "frame_size": f"{frames[0].shape[1]}x{frames[0].shape[0]}",
@@ -787,6 +813,7 @@ def main() -> None:
             if cached_idle_mp4 is not None:
                 return cached_idle_mp4
             base = list(active_idle_frames[:75])
+            gen = idle_generation
         sil_buf = io.BytesIO()
         with wave.open(sil_buf, "wb") as wf:
             wf.setnchannels(1)
@@ -795,7 +822,8 @@ def main() -> None:
             wf.writeframes(b"\x00\x00" * int(16000 * len(base) / 25.0))
         mp4 = encode_frames_with_wav(base, sil_buf.getvalue(), fps=25, encoder_args=encoder_args)
         with frames_lock:
-            cached_idle_mp4 = mp4
+            if idle_generation == gen:
+                cached_idle_mp4 = mp4
         return mp4
 
     server = ThreadingHTTPServer(

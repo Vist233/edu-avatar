@@ -851,16 +851,21 @@
 
     // Hands-Free Full-Duplex Live Voice Mode state
     let liveCallActive = false;
+    let isStartingLiveCall = false;
+    let liveCallSessionId = 0;
     let liveStream = null;
     let liveAudioCtx = null;
     let liveVadTimer = null;
     let liveRecorder = null;
     let liveChunks = [];
     let liveCapturing = false;
+    let liveDiscardOnStop = false;
     let liveSpeechMs = 0;
     let liveSilenceMs = 0;
     let liveBargeInMs = 0;
     let liveBusyTranscribing = false;
+    let liveAsrAbort = null;
+    let activeLiveAsrReqId = 0;
 
     function isSystemSpeakingOrThinking() {
       return activeStreamEpoch === playbackEpoch || activeDrainEpoch === playbackEpoch || audioQueue.length > 0;
@@ -982,11 +987,34 @@
       }
     }
 
+    function abortLiveCaptureSegment() {
+      liveCapturing = false;
+      liveSpeechMs = 0;
+      liveSilenceMs = 0;
+      liveBargeInMs = 0;
+      if (liveRecorder && liveRecorder.state !== "inactive") {
+        liveDiscardOnStop = true;
+        try { liveRecorder.stop(); } catch (_) {}
+      }
+      liveChunks = [];
+    }
+
+    function abortLiveAsr() {
+      activeLiveAsrReqId += 1;
+      liveBusyTranscribing = false;
+      if (liveAsrAbort) {
+        liveAsrAbort.abort();
+        liveAsrAbort = null;
+      }
+    }
+
     function interruptAll(showInterrupted = false) {
       playbackEpoch += 1;
       activeStreamEpoch = null;
       activeDrainEpoch = null;
       teardownRecording(true);
+      abortLiveCaptureSegment();
+      abortLiveAsr();
       if (activeAbort) {
         activeAbort.abort();
         activeAbort = null;
@@ -1255,7 +1283,7 @@
             try { evt = JSON.parse(payload); } catch (_) { continue; }
 
             const delta = evt.choices && evt.choices[0] && evt.choices[0].delta && evt.choices[0].delta.content;
-            if (evt.edu_meta) lastMeta = evt.edu_meta;
+            if (evt.edu_qa_meta) lastMeta = evt.edu_qa_meta;
             if (delta) {
               fullText += delta;
               answerBox.textContent = fullText;
@@ -1361,20 +1389,17 @@
     }
 
     function stopLiveCall() {
+      liveCallSessionId += 1;
+      isStartingLiveCall = false;
       liveCallActive = false;
-      liveCapturing = false;
-      liveSpeechMs = 0;
-      liveSilenceMs = 0;
-      liveBargeInMs = 0;
+      abortLiveCaptureSegment();
+      abortLiveAsr();
       liveCallBtn.classList.remove("active");
       liveCallLabel.textContent = "开启实时通话";
       updateEqBars(0);
       if (liveVadTimer !== null) {
         clearInterval(liveVadTimer);
         liveVadTimer = null;
-      }
-      if (liveRecorder && liveRecorder.state !== "inactive") {
-        try { liveRecorder.stop(); } catch (_) {}
       }
       liveRecorder = null;
       if (liveStream) {
@@ -1388,8 +1413,12 @@
       reconcileStageIdle(playbackEpoch);
     }
 
-    async function transcribeLiveBlob(blob) {
-      if (!blob || blob.size < 1800 || !liveCallActive) return;
+    async function transcribeLiveBlob(blob, sessionId) {
+      if (!blob || blob.size < 1800 || !liveCallActive || sessionId !== liveCallSessionId) return;
+      abortLiveAsr();
+      const myReqId = activeLiveAsrReqId;
+      const controller = new AbortController();
+      liveAsrAbort = controller;
       liveBusyTranscribing = true;
       const epoch = playbackEpoch;
       const t0 = performance.now();
@@ -1397,6 +1426,7 @@
       try {
         const resp = await fetch(`${apiBase}/v1/asr`, {
           method: "POST",
+          signal: controller.signal,
           headers: {
             "Content-Type": blob.type || "audio/webm",
             "X-Filename": blob.type.includes("mp4") ? "live.m4a" : "live.webm"
@@ -1404,7 +1434,7 @@
           body: blob
         });
         const res = await resp.json();
-        if (!liveCallActive || epoch !== playbackEpoch) return;
+        if (!liveCallActive || sessionId !== liveCallSessionId || epoch !== playbackEpoch || myReqId !== activeLiveAsrReqId) return;
         const txt = (res.text || "").trim();
         if (resp.ok && txt.length >= 2) {
           const asrMs = Math.round(performance.now() - t0);
@@ -1414,16 +1444,22 @@
         } else {
           reconcileStageIdle(epoch);
         }
-      } catch (_) {
-        reconcileStageIdle(epoch);
+      } catch (err) {
+        if (err && err.name === "AbortError") return;
+        if (sessionId === liveCallSessionId && epoch === playbackEpoch) reconcileStageIdle(epoch);
       } finally {
-        liveBusyTranscribing = false;
+        if (activeLiveAsrReqId === myReqId) {
+          liveBusyTranscribing = false;
+          liveAsrAbort = null;
+        }
       }
     }
 
     function startLiveCaptureSegment() {
       if (!liveStream || liveCapturing || !liveCallActive) return;
+      const sessionId = liveCallSessionId;
       liveCapturing = true;
+      liveDiscardOnStop = false;
       liveChunks = [];
       liveSilenceMs = 0;
       setStageState("listening", "正在倾听你的提问...");
@@ -1440,12 +1476,14 @@
         if (ev.data && ev.data.size > 0) liveChunks.push(ev.data);
       };
       liveRecorder.onstop = () => {
+        const discard = liveDiscardOnStop;
+        liveDiscardOnStop = false;
         const chunks = liveChunks.slice();
         liveChunks = [];
         liveCapturing = false;
-        if (!liveCallActive || chunks.length === 0) return;
+        if (discard || !liveCallActive || sessionId !== liveCallSessionId || chunks.length === 0) return;
         const blob = new Blob(chunks, { type: mimeType || "audio/webm" });
-        transcribeLiveBlob(blob);
+        transcribeLiveBlob(blob, sessionId);
       };
       liveRecorder.start(150);
     }
@@ -1461,13 +1499,17 @@
         stopLiveCall();
         return;
       }
+      if (isStartingLiveCall) return;
       if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
         setStageState("idle", "当前浏览器不支持麦克风实时通话");
         return;
       }
       teardownRecording(true);
+      isStartingLiveCall = true;
+      const mySession = ++liveCallSessionId;
+      let stream;
       try {
-        liveStream = await navigator.mediaDevices.getUserMedia({
+        stream = await navigator.mediaDevices.getUserMedia({
           audio: {
             echoCancellation: true,
             noiseSuppression: true,
@@ -1475,10 +1517,17 @@
           }
         });
       } catch (_) {
+        if (mySession === liveCallSessionId) isStartingLiveCall = false;
         setStageState("idle", "无法访问麦克风，请允许浏览器录音权限");
         return;
       }
+      if (mySession !== liveCallSessionId) {
+        stream.getTracks().forEach((t) => t.stop());
+        return;
+      }
 
+      isStartingLiveCall = false;
+      liveStream = stream;
       liveCallActive = true;
       liveCallBtn.classList.add("active");
       liveCallLabel.textContent = "实时通话中";
@@ -1492,7 +1541,7 @@
       const data = new Uint8Array(analyser.fftSize);
 
       liveVadTimer = setInterval(() => {
-        if (!liveCallActive) return;
+        if (!liveCallActive || mySession !== liveCallSessionId) return;
         analyser.getByteTimeDomainData(data);
         let sum = 0;
         for (let i = 0; i < data.length; i++) {
@@ -1504,7 +1553,7 @@
 
         const busy = isSystemSpeakingOrThinking();
         if (busy) {
-          // Barge-in detection while interviewer is speaking (higher threshold to avoid speaker echo)
+          if (liveCapturing) abortLiveCaptureSegment();
           if (rms > 0.065) {
             liveBargeInMs += 80;
             if (liveBargeInMs >= 260) {
@@ -1750,7 +1799,7 @@
         });
         const res = await resp.json();
         if (resp.ok && res.profile) {
-          applyProfile(res.profile);
+          applyProfile(res.profile, true);
           const msg = res.gpu_synced ? "已更换真人形象并同步 GPU 口型" : "已更换本地真人形象";
           sceneSyncHint.textContent = msg;
           setStageState(liveCallActive ? "listening" : "idle", msg);
@@ -1778,7 +1827,7 @@
         });
         const res = await resp.json();
         if (resp.ok && res.profile) {
-          applyProfile(res.profile);
+          applyProfile(res.profile, true);
           sceneSyncHint.textContent = res.gpu_synced ? "自定义真实背景已同步 GPU" : "已更新真实背景";
         } else {
           sceneSyncHint.textContent = `背景上传失败: ${res.error || "unknown"}`;

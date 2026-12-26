@@ -98,7 +98,8 @@ class _KeepAliveGPUClient:
         self._lock = threading.Lock()
         self._conn: http.client.HTTPConnection | None = None
 
-    def _get_conn(self, timeout: float) -> http.client.HTTPConnection:
+    def _get_conn(self, timeout: float) -> tuple[http.client.HTTPConnection, bool]:
+        reused = self._conn is not None
         if self._conn is None:
             if self.scheme == "https":
                 self._conn = http.client.HTTPSConnection(
@@ -108,7 +109,9 @@ class _KeepAliveGPUClient:
                 self._conn = http.client.HTTPConnection(self.host, self.port, timeout=timeout)
         else:
             self._conn.timeout = timeout
-        return self._conn
+            if self._conn.sock is not None:
+                self._conn.sock.settimeout(timeout)
+        return self._conn, reused
 
     def get(self, path: str, timeout: float = 30.0) -> tuple[int, dict[str, str], bytes]:
         has_proxy = bool(os.environ.get("https_proxy") or os.environ.get("HTTPS_PROXY") or os.environ.get("all_proxy") or os.environ.get("ALL_PROXY"))
@@ -117,8 +120,8 @@ class _KeepAliveGPUClient:
                 return resp.status, dict(resp.headers.items()), resp.read()
         with self._lock:
             for attempt in range(2):
+                conn, reused = self._get_conn(timeout)
                 try:
-                    conn = self._get_conn(timeout)
                     conn.request("GET", path, headers={"Connection": "keep-alive"})
                     resp = conn.getresponse()
                     body = resp.read()
@@ -130,6 +133,15 @@ class _KeepAliveGPUClient:
                             pass
                         self._conn = None
                     return resp.status, hdrs, body
+                except (http.client.RemoteDisconnected, BrokenPipeError, ConnectionResetError):
+                    if self._conn is not None:
+                        try:
+                            self._conn.close()
+                        except Exception:
+                            pass
+                        self._conn = None
+                    if not reused or attempt == 1:
+                        raise
                 except Exception:
                     if self._conn is not None:
                         try:
@@ -137,8 +149,7 @@ class _KeepAliveGPUClient:
                         except Exception:
                             pass
                         self._conn = None
-                    if attempt == 1:
-                        raise
+                    raise
             raise RuntimeError("GPU worker GET failed")
 
     def post(self, path: str, data: bytes, headers: dict[str, str], timeout: float = 60.0) -> tuple[int, dict[str, str], bytes]:
@@ -152,8 +163,8 @@ class _KeepAliveGPUClient:
         req_headers = {"Connection": "keep-alive", "Content-Length": str(len(data)), **headers}
         with self._lock:
             for attempt in range(2):
+                conn, reused = self._get_conn(timeout)
                 try:
-                    conn = self._get_conn(timeout)
                     conn.request("POST", path, body=data, headers=req_headers)
                     resp = conn.getresponse()
                     body = resp.read()
@@ -165,6 +176,15 @@ class _KeepAliveGPUClient:
                             pass
                         self._conn = None
                     return resp.status, hdrs, body
+                except (http.client.RemoteDisconnected, BrokenPipeError, ConnectionResetError):
+                    if self._conn is not None:
+                        try:
+                            self._conn.close()
+                        except Exception:
+                            pass
+                        self._conn = None
+                    if not reused or attempt == 1:
+                        raise
                 except Exception:
                     if self._conn is not None:
                         try:
@@ -172,8 +192,7 @@ class _KeepAliveGPUClient:
                         except Exception:
                             pass
                         self._conn = None
-                    if attempt == 1:
-                        raise
+                    raise
             raise RuntimeError("GPU worker request failed")
 
 
@@ -784,7 +803,18 @@ def build_handler(
                 bg_file = bg_dir / f"preset_{preset_id}.jpg"
                 try:
                     if not bg_file.is_file() or bg_file.stat().st_size < 1024:
-                        urllib.request.urlretrieve(PRESET_BACKGROUNDS[preset_id]["url"], str(bg_file))
+                        with urllib.request.urlopen(PRESET_BACKGROUNDS[preset_id]["url"], timeout=15.0) as dl_resp:
+                            dl_bytes = dl_resp.read(15 * 1024 * 1024)
+                        if len(dl_bytes) < 1024:
+                            raise RuntimeError("Downloaded preset background is empty or truncated")
+                        fd, tmp_bg = tempfile.mkstemp(dir=str(bg_dir), suffix=".part")
+                        try:
+                            with os.fdopen(fd, "wb") as fh:
+                                fh.write(dl_bytes)
+                            os.replace(tmp_bg, bg_file)
+                        except BaseException:
+                            Path(tmp_bg).unlink(missing_ok=True)
+                            raise
                     bg_bytes = bg_file.read_bytes()
                 except Exception as exc:
                     self._send_json(502, {"error": "preset_download_failed", "detail": str(exc)})
