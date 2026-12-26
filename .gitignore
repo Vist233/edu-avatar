@@ -4,17 +4,20 @@ __pycache__/
 .venv/
 venv/
 
-# Heavy assets & upstream clones
+# Heavy assets, generated videos/audio & upstream clones
 models/
 checkpoints/
 weights/
 third_party/
+artifacts/
 *.onnx
 *.pt
 *.pth
 *.safetensors
 *.bin
 *.ckpt
+*.mp4
+*.wav
 
 # Local runtime logs & OS files
 .DS_Store

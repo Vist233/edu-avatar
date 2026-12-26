@@ -1,4 +1,4 @@
-"""Minimal OpenAI-compatible HTTP server for plugging EduQAEngine into voice/avatar pipelines."""
+"""HTTP server exposing OpenAI-compatible Q&A, feedback, tiny-zh-tts audio, and Web UI."""
 
 from __future__ import annotations
 
@@ -10,25 +10,104 @@ import time
 import uuid
 
 from .engine import EduQAEngine
+from .llm_client import BudgetExceededError, FallbackLLMClient
+from .prompts import split_for_streaming
+from .tts import TinyZhTTSAdapter
 
 
-DEFAULT_DATA_PATH = Path(__file__).resolve().parents[2] / "data" / "sample_curriculum.json"
+REPO_ROOT = Path(__file__).resolve().parents[2]
+DEFAULT_DATA_PATH = REPO_ROOT / "data" / "interview_bank.json"
+DEFAULT_WEB_PATH = REPO_ROOT / "web" / "index.html"
+DEFAULT_LOG_PATH = REPO_ROOT / "logs" / "sessions.jsonl"
 
 
-def build_handler(engine: EduQAEngine) -> type[BaseHTTPRequestHandler]:
+def build_handler(
+    engine: EduQAEngine,
+    tts: TinyZhTTSAdapter,
+    web_path: Path = DEFAULT_WEB_PATH,
+) -> type[BaseHTTPRequestHandler]:
     class EduQAHandler(BaseHTTPRequestHandler):
+        def _send_cors(self) -> None:
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
+
         def _send_json(self, status: int, payload: dict) -> None:
             body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
             self.send_response(status)
+            self._send_cors()
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
 
+        def do_OPTIONS(self) -> None:  # noqa: N802
+            self.send_response(204)
+            self._send_cors()
+            self.end_headers()
+
         def do_GET(self) -> None:  # noqa: N802
-            if self.path == "/health":
-                self._send_json(200, {"status": "ok", "items": len(engine.items)})
+            if self.path in ("/", "/index.html"):
+                if web_path.is_file():
+                    body = web_path.read_bytes()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                self._send_json(404, {"error": "web_ui_missing"})
                 return
+
+            if self.path == "/health":
+                self._send_json(
+                    200,
+                    {
+                        "status": "ok",
+                        "items": len(engine.items),
+                        "tts_available": tts.is_available(),
+                        "nokey_base_url": engine.llm_client.nokey_base_url,
+                        "deepseek_fallback_configured": bool(engine.llm_client.deepseek_api_key),
+                        "deepseek_spent_usd": round(engine.llm_client.spent_usd, 6),
+                        "deepseek_budget_usd": engine.llm_client.max_budget_usd,
+                    },
+                )
+                return
+
+            if self.path == "/v1/models":
+                self._send_json(
+                    200,
+                    {
+                        "object": "list",
+                        "data": [
+                            {"id": "edu-qa-short", "object": "model", "owned_by": "edu-avatar"},
+                            {"id": "edu-qa-medium", "object": "model", "owned_by": "edu-avatar"},
+                            {"id": "edu-qa-detailed", "object": "model", "owned_by": "edu-avatar"},
+                        ],
+                    },
+                )
+                return
+
+            if self.path == "/v1/questions":
+                self._send_json(
+                    200,
+                    {
+                        "questions": [
+                            {
+                                "id": it.id,
+                                "topic": it.topic,
+                                "company_tags": list(it.company_tags),
+                                "question": it.question,
+                                "interviewer_intent": it.interviewer_intent,
+                                "key_points": list(it.key_points),
+                                "follow_up": it.follow_up,
+                            }
+                            for it in engine.items
+                        ]
+                    },
+                )
+                return
+
             self._send_json(404, {"error": "not_found"})
 
         def do_POST(self) -> None:  # noqa: N802
@@ -49,37 +128,65 @@ def build_handler(engine: EduQAEngine) -> type[BaseHTTPRequestHandler]:
                         user_msg = content if isinstance(content, str) else str(content)
                         break
 
-                qa_res = engine.answer_question(user_msg)
+                model_name = str(data.get("model", "edu-qa-medium"))
+                explicit_length = data.get("length")
+                if not explicit_length:
+                    if model_name.endswith("-short"):
+                        explicit_length = "short"
+                    elif model_name.endswith("-detailed"):
+                        explicit_length = "detailed"
+                    elif model_name.endswith("-medium"):
+                        explicit_length = "medium"
+
+                include_follow_up = bool(data.get("include_follow_up", False))
+                strict_kb = data.get("strict_kb")
+
+                try:
+                    qa_res = engine.answer_question(
+                        user_msg,
+                        length=explicit_length,
+                        include_follow_up=include_follow_up,
+                        strict_kb=strict_kb,
+                    )
+                except BudgetExceededError as exc:
+                    self._send_json(402, {"error": "budget_exceeded", "detail": str(exc)})
+                    return
+
                 created = int(time.time())
                 completion_id = f"chatcmpl-{uuid.uuid4().hex[:12]}"
 
                 if data.get("stream"):
                     self.send_response(200)
+                    self._send_cors()
                     self.send_header("Content-Type", "text/event-stream; charset=utf-8")
                     self.send_header("Cache-Control", "no-cache")
                     self.end_headers()
-                    chunk = {
-                        "id": completion_id,
-                        "object": "chat.completion.chunk",
-                        "created": created,
-                        "model": data.get("model", "edu-qa-local"),
-                        "choices": [
-                            {
-                                "index": 0,
-                                "delta": {"role": "assistant", "content": qa_res.answer},
-                                "finish_reason": None,
-                            }
-                        ],
-                    }
+                    segments = split_for_streaming(qa_res.answer)
+                    for idx, seg in enumerate(segments):
+                        delta = {"content": seg}
+                        if idx == 0:
+                            delta["role"] = "assistant"
+                        chunk = {
+                            "id": completion_id,
+                            "object": "chat.completion.chunk",
+                            "created": created,
+                            "model": model_name,
+                            "choices": [{"index": 0, "delta": delta, "finish_reason": None}],
+                        }
+                        self.wfile.write(
+                            f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n".encode("utf-8")
+                        )
+                        self.wfile.flush()
                     done_chunk = {
                         "id": completion_id,
                         "object": "chat.completion.chunk",
                         "created": created,
-                        "model": data.get("model", "edu-qa-local"),
+                        "model": model_name,
                         "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
                     }
-                    self.wfile.write(f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n".encode("utf-8"))
-                    self.wfile.write(f"data: {json.dumps(done_chunk, ensure_ascii=False)}\n\n".encode("utf-8"))
+                    self.wfile.write(
+                        f"data: {json.dumps(done_chunk, ensure_ascii=False)}\n\n".encode("utf-8")
+                    )
                     self.wfile.write(b"data: [DONE]\n\n")
                     self.wfile.flush()
                     return
@@ -90,7 +197,7 @@ def build_handler(engine: EduQAEngine) -> type[BaseHTTPRequestHandler]:
                         "id": completion_id,
                         "object": "chat.completion",
                         "created": created,
-                        "model": data.get("model", "edu-qa-local"),
+                        "model": model_name,
                         "choices": [
                             {
                                 "index": 0,
@@ -102,7 +209,13 @@ def build_handler(engine: EduQAEngine) -> type[BaseHTTPRequestHandler]:
                             "matched": qa_res.matched,
                             "item_id": qa_res.item_id,
                             "topic": qa_res.topic,
+                            "length": qa_res.length,
+                            "provider": qa_res.provider,
+                            "model": qa_res.model,
                             "confidence": qa_res.confidence,
+                            "estimated_cost_usd": qa_res.estimated_cost_usd,
+                            "follow_up": qa_res.follow_up,
+                            "key_points": list(qa_res.key_points),
                             "mode": qa_res.mode,
                         },
                     },
@@ -110,12 +223,15 @@ def build_handler(engine: EduQAEngine) -> type[BaseHTTPRequestHandler]:
                 return
 
             if self.path == "/v1/feedback":
-                item_id = data.get("item_id", "")
-                learner_answer = data.get("learner_answer", "")
+                item_id = str(data.get("item_id", ""))
+                learner_answer = str(data.get("learner_answer", ""))
                 try:
                     fb = engine.evaluate_learner_answer(item_id, learner_answer)
                 except KeyError as exc:
                     self._send_json(404, {"error": str(exc)})
+                    return
+                except BudgetExceededError as exc:
+                    self._send_json(402, {"error": "budget_exceeded", "detail": str(exc)})
                     return
                 self._send_json(
                     200,
@@ -125,8 +241,31 @@ def build_handler(engine: EduQAEngine) -> type[BaseHTTPRequestHandler]:
                         "covered_points": list(fb.covered_points),
                         "missing_points": list(fb.missing_points),
                         "feedback_text": fb.feedback_text,
+                        "provider": fb.provider,
+                        "follow_up": fb.follow_up,
                     },
                 )
+                return
+
+            if self.path == "/v1/tts":
+                text = str(data.get("text", "")).strip()
+                if not text:
+                    self._send_json(400, {"error": "empty_text"})
+                    return
+                try:
+                    res = tts.synthesize(text)
+                except Exception as exc:
+                    self._send_json(503, {"error": "tts_unavailable", "detail": str(exc)})
+                    return
+                self.send_response(200)
+                self._send_cors()
+                self.send_header("Content-Type", "audio/wav")
+                self.send_header("Content-Length", str(len(res.wav_bytes)))
+                self.send_header("X-TTS-Backend", res.backend)
+                self.send_header("X-TTS-Duration", str(res.duration_sec))
+                self.send_header("X-TTS-Elapsed", str(res.elapsed_sec))
+                self.end_headers()
+                self.wfile.write(res.wav_bytes)
                 return
 
             self._send_json(404, {"error": "not_found"})
@@ -138,15 +277,29 @@ def build_handler(engine: EduQAEngine) -> type[BaseHTTPRequestHandler]:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Run local EduQA OpenAI-compatible server")
+    parser = argparse.ArgumentParser(description="Run edu-avatar Q&A + TTS + Web UI server")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8090)
     parser.add_argument("--data", default=str(DEFAULT_DATA_PATH))
+    parser.add_argument("--offline", action="store_true", help="Disable remote nokey/DeepSeek calls")
+    parser.add_argument("--max-budget-usd", type=float, default=1.0)
     args = parser.parse_args()
 
-    engine = EduQAEngine.from_json(args.data)
-    server = ThreadingHTTPServer((args.host, args.port), build_handler(engine))
-    print(f"EduQA server listening on http://{args.host}:{args.port} ({len(engine.items)} items)")
+    llm_client = FallbackLLMClient(
+        max_budget_usd=args.max_budget_usd,
+        enable_remote=not args.offline,
+    )
+    engine = EduQAEngine.from_json(
+        args.data,
+        llm_client=llm_client,
+        log_path=DEFAULT_LOG_PATH,
+    )
+    tts = TinyZhTTSAdapter()
+    server = ThreadingHTTPServer((args.host, args.port), build_handler(engine, tts))
+    print(
+        f"edu-avatar server listening on http://{args.host}:{args.port} "
+        f"(items={len(engine.items)}, tts={tts.is_available()}, remote={not args.offline})"
+    )
     try:
         server.serve_forever()
     except KeyboardInterrupt:
