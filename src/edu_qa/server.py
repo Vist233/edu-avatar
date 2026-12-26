@@ -11,6 +11,7 @@ import uuid
 
 from .engine import EduQAEngine
 from .llm_client import BudgetExceededError, FallbackLLMClient
+from .onboarding import AvatarOnboardingManager
 from .prompts import split_for_streaming
 from .tts import TinyZhTTSAdapter
 
@@ -52,6 +53,7 @@ def build_handler(
     uploads_dir: Path = DEFAULT_UPLOADS_DIR,
 ) -> type[BaseHTTPRequestHandler]:
     profile_path = uploads_dir / "active_profile.json"
+    onboarding = AvatarOnboardingManager(uploads_dir=uploads_dir)
 
     def _read_profile() -> dict:
         if profile_path.is_file():
@@ -110,19 +112,26 @@ def build_handler(
                 self._send_json(200, _read_profile())
                 return
 
+            if self.path == "/v1/avatars":
+                self._send_json(200, {"avatars": onboarding.list_assets()})
+                return
+
             if self.path.startswith("/uploads/"):
                 parts = Path(self.path[len("/uploads/"):]).parts
+                target = None
                 if len(parts) == 2 and parts[0] in ("avatars", "backgrounds"):
                     target = uploads_dir / parts[0] / Path(parts[1]).name
-                    if target.is_file():
-                        body = target.read_bytes()
-                        self.send_response(200)
-                        self._send_cors()
-                        self.send_header("Content-Type", _mime_for_path(target))
-                        self.send_header("Content-Length", str(len(body)))
-                        self.end_headers()
-                        self.wfile.write(body)
-                        return
+                elif len(parts) == 3 and parts[0] == "assets":
+                    target = uploads_dir / "assets" / Path(parts[1]).name / Path(parts[2]).name
+                if target is not None and target.is_file():
+                    body = target.read_bytes()
+                    self.send_response(200)
+                    self._send_cors()
+                    self.send_header("Content-Type", _mime_for_path(target))
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
                 self._send_json(404, {"error": "upload_not_found"})
                 return
 
@@ -227,11 +236,12 @@ def build_handler(
 
         def do_POST(self) -> None:  # noqa: N802
             length = int(self.headers.get("Content-Length", "0"))
-            if self.path in ("/v1/upload/avatar", "/v1/upload/background"):
+            if self.path in ("/v1/upload/avatar", "/v1/upload/background", "/v1/avatar/onboard"):
                 if length <= 0 or length > MAX_UPLOAD_BYTES:
                     self._send_json(400, {"error": "invalid_upload_size", "max_bytes": MAX_UPLOAD_BYTES})
                     return
-                is_avatar = self.path.endswith("/avatar")
+                is_onboard = self.path == "/v1/avatar/onboard"
+                is_avatar = self.path.endswith("/avatar") or is_onboard
                 kind = "avatars" if is_avatar else "backgrounds"
                 allowed = ALLOWED_AVATAR_EXTS if is_avatar else ALLOWED_BG_EXTS
                 raw_name = self.headers.get("X-Filename", "custom.mp4" if is_avatar else "custom_bg.jpg")
@@ -246,6 +256,24 @@ def build_handler(
                 dst = dst_dir / fname
                 dst.write_bytes(raw_bytes)
                 url = f"/uploads/{kind}/{fname}"
+                if is_onboard:
+                    try:
+                        asset = onboarding.onboard(dst, background_url=_read_profile().get("background_url"))
+                    except Exception as exc:
+                        self._send_json(422, {"error": "onboarding_failed", "detail": str(exc)})
+                        return
+                    prof = _write_profile(
+                        {
+                            "avatar_id": asset.avatar_id,
+                            "avatar_url": asset.idle_loop_url,
+                            "avatar_path": asset.idle_loop_path,
+                            "avatar_is_video": True,
+                            "source_type": asset.source_type,
+                            "driver_mode": asset.driver_mode,
+                        }
+                    )
+                    self._send_json(200, {"ok": True, "asset": asset.__dict__, "profile": prof})
+                    return
                 if is_avatar:
                     prof = _write_profile(
                         {

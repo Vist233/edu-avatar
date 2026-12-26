@@ -315,7 +315,7 @@
       const file = e.target.files && e.target.files[0];
       if (!file) return;
       setSpeakingUI(false, "正在上传真人底片视频...");
-      const resp = await fetch(`${apiBase}/v1/upload/avatar`, {
+      const resp = await fetch(`${apiBase}/v1/avatar/onboard`, {
         method: "POST",
         headers: { "X-Filename": encodeURIComponent(file.name) },
         body: file

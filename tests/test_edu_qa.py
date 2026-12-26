@@ -204,6 +204,23 @@ class TestEduQAEngine(unittest.TestCase):
         self.assertTrue(np.all(out[4:, :] == 40))
         self.assertGreater(float(out[:4, :].mean()), 150.0)
 
+    def test_avatar_onboarding_photo_to_25fps_idle_loop(self) -> None:
+        import tempfile
+        from edu_qa.onboarding import AvatarOnboardingManager
+
+        src_photo = ROOT / "assets" / "real_interviewer.jpg"
+        if not src_photo.is_file():
+            self.skipTest("real_interviewer.jpg not present")
+        with tempfile.TemporaryDirectory() as tmp:
+            mgr = AvatarOnboardingManager(uploads_dir=pathlib.Path(tmp))
+            asset = mgr.onboard(src_photo, run_ffmpeg=True)
+            self.assertEqual(asset.source_type, "photo")
+            self.assertEqual(asset.status, "ready")
+            loop_file = pathlib.Path(asset.idle_loop_path)
+            self.assertTrue(loop_file.is_file())
+            self.assertIn(b"ftyp", loop_file.read_bytes()[:24])
+            self.assertEqual(len(mgr.list_assets()), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
