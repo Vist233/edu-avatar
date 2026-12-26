@@ -853,22 +853,38 @@
       };
     });
 
-    // Sequential Sentence TTS Queue (Epoch-Owned, Zero Dual-Playback Race, Per-Item ObjectURL Cleanup)
+    // Sequential Sentence Playback Queue: uses real GPU lip-sync MP4 chunks when connected, else instant TTS audio
     function enqueueSentenceSpeech(sentence, epoch, onFirstAudioStart) {
       if (!sentence || epoch !== playbackEpoch || !document.getElementById("autoSpeakCheck").checked) {
         return;
       }
       const signal = activeAbort ? activeAbort.signal : undefined;
-      const wavPromise = fetch(`${apiBase}/v1/tts`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ text: sentence }),
-        signal
-      })
-        .then((r) => (r.ok ? r.blob() : null))
-        .catch(() => null);
+      const useVideo = remoteLipsyncConnected;
+      const mediaPromise = useVideo
+        ? fetch(`${apiBase}/v1/render_lipsync`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ text: sentence }),
+            signal
+          })
+            .then(async (r) => {
+              if (!r.ok) return null;
+              const renderMs = r.headers.get("X-Render-Ms");
+              const renderFps = r.headers.get("X-Render-FPS");
+              const blob = await r.blob();
+              return { kind: "video", blob, renderMs, renderFps };
+            })
+            .catch(() => null)
+        : fetch(`${apiBase}/v1/tts`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ text: sentence }),
+            signal
+          })
+            .then(async (r) => (r.ok ? { kind: "audio", blob: await r.blob() } : null))
+            .catch(() => null);
 
-      audioQueue.push({ wavPromise, epoch, onFirstAudioStart });
+      audioQueue.push({ mediaPromise, epoch, onFirstAudioStart });
       if (activeDrainEpoch !== epoch) {
         drainAudioQueue(epoch);
       }
@@ -876,49 +892,92 @@
 
     async function drainAudioQueue(epoch) {
       activeDrainEpoch = epoch;
+      let playedVideo = false;
       try {
         while (audioQueue.length > 0 && epoch === playbackEpoch) {
           const item = audioQueue.shift();
           if (item.epoch !== playbackEpoch) break;
-          const blob = await item.wavPromise;
-          if (!blob || item.epoch !== playbackEpoch) continue;
+          const res = await item.mediaPromise;
+          if (!res || !res.blob || item.epoch !== playbackEpoch) continue;
 
-          const url = URL.createObjectURL(blob);
+          const url = URL.createObjectURL(res.blob);
           activeObjectUrls.add(url);
-          audioPlayer.src = url;
-          setStageState("speaking", "AI 面试官正在回答...");
+          if (res.kind === "video") {
+            playedVideo = true;
+            imgEl.classList.add("hidden");
+            videoEl.classList.remove("hidden");
+            videoEl.muted = false;
+            videoEl.loop = false;
+            videoEl.src = url;
+            const fpsTag = res.renderFps ? ` · ${res.renderFps} FPS` : "";
+            setStageState("speaking", `AI 面试官正在回答${fpsTag}`);
 
-          try {
-            await new Promise((resolve) => {
-              const done = () => {
-                audioPlayer.removeEventListener("ended", done);
-                audioPlayer.removeEventListener("error", done);
-                audioPlayer.removeEventListener("pause", done);
-                resolve();
-              };
-              audioPlayer.addEventListener("ended", done);
-              audioPlayer.addEventListener("error", done);
-              audioPlayer.addEventListener("pause", done);
-              const playPromise = audioPlayer.play();
-              if (playPromise && typeof playPromise.then === "function") {
-                playPromise
-                  .then(() => {
-                    if (epoch === playbackEpoch && item.onFirstAudioStart) {
-                      item.onFirstAudioStart();
-                    }
-                  })
-                  .catch(done);
-              } else if (item.onFirstAudioStart) {
-                item.onFirstAudioStart();
-              }
-            });
-          } finally {
-            revokeUrl(url);
+            try {
+              await new Promise((resolve) => {
+                const done = () => {
+                  videoEl.removeEventListener("ended", done);
+                  videoEl.removeEventListener("error", done);
+                  videoEl.removeEventListener("pause", done);
+                  resolve();
+                };
+                videoEl.addEventListener("ended", done);
+                videoEl.addEventListener("error", done);
+                videoEl.addEventListener("pause", done);
+                const playPromise = videoEl.play();
+                if (playPromise && typeof playPromise.then === "function") {
+                  playPromise
+                    .then(() => {
+                      if (epoch === playbackEpoch && item.onFirstAudioStart) {
+                        item.onFirstAudioStart();
+                      }
+                    })
+                    .catch(done);
+                } else if (item.onFirstAudioStart) {
+                  item.onFirstAudioStart();
+                }
+              });
+            } finally {
+              revokeUrl(url);
+            }
+          } else {
+            audioPlayer.src = url;
+            setStageState("speaking", "AI 面试官正在回答...");
+
+            try {
+              await new Promise((resolve) => {
+                const done = () => {
+                  audioPlayer.removeEventListener("ended", done);
+                  audioPlayer.removeEventListener("error", done);
+                  audioPlayer.removeEventListener("pause", done);
+                  resolve();
+                };
+                audioPlayer.addEventListener("ended", done);
+                audioPlayer.addEventListener("error", done);
+                audioPlayer.addEventListener("pause", done);
+                const playPromise = audioPlayer.play();
+                if (playPromise && typeof playPromise.then === "function") {
+                  playPromise
+                    .then(() => {
+                      if (epoch === playbackEpoch && item.onFirstAudioStart) {
+                        item.onFirstAudioStart();
+                      }
+                    })
+                    .catch(done);
+                } else if (item.onFirstAudioStart) {
+                  item.onFirstAudioStart();
+                }
+              });
+            } finally {
+              revokeUrl(url);
+            }
           }
         }
       } finally {
         if (activeDrainEpoch === epoch) {
           activeDrainEpoch = null;
+        }
+        if (playedVideo && epoch === playbackEpoch) {
+          restoreIdleVisual();
         }
         reconcileStageIdle(epoch);
       }

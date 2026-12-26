@@ -378,6 +378,19 @@ def build_handler(
                     )
                 else:
                     prof = _write_profile({"background_url": url, "background_path": str(dst)})
+                    if lipsync_url:
+                        try:
+                            bg_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                            bg_req = urllib.request.Request(
+                                url=f"{lipsync_url}/set_background",
+                                data=raw_bytes,
+                                headers={"Content-Type": "image/jpeg"},
+                                method="POST",
+                            )
+                            with bg_opener.open(bg_req, timeout=10):
+                                pass
+                        except Exception:
+                            pass
                 self._send_json(200, {"ok": True, "url": url, "bytes": len(raw_bytes), "profile": _public_profile(prof)})
                 return
 
@@ -585,14 +598,19 @@ def build_handler(
                     return
                 try:
                     tts_res = tts.synthesize(text)
+                    local_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
                     req = urllib.request.Request(
-                        url=f"{lipsync_url}/render",
+                        url=f"{lipsync_url}/render_chunk",
                         data=tts_res.wav_bytes,
                         headers={"Content-Type": "audio/wav"},
                         method="POST",
                     )
-                    with urllib.request.urlopen(req, timeout=120) as resp:
+                    with local_opener.open(req, timeout=60) as resp:
                         mp4_bytes = resp.read()
+                        render_fps = resp.headers.get("X-Render-FPS", "")
+                        render_ms = resp.headers.get("X-Render-Ms", "")
+                        render_engine = resp.headers.get("X-Engine", "")
+                        lipsync_real = resp.headers.get("X-LipSync-Real", "false")
                 except Exception as exc:
                     self._send_json(502, {"error": "remote_lipsync_failed", "detail": str(exc)})
                     return
@@ -600,6 +618,13 @@ def build_handler(
                 self._send_cors()
                 self.send_header("Content-Type", "video/mp4")
                 self.send_header("Content-Length", str(len(mp4_bytes)))
+                if render_fps:
+                    self.send_header("X-Render-FPS", render_fps)
+                if render_ms:
+                    self.send_header("X-Render-Ms", render_ms)
+                if render_engine:
+                    self.send_header("X-Engine", render_engine)
+                self.send_header("X-LipSync-Real", lipsync_real)
                 self.end_headers()
                 self.wfile.write(mp4_bytes)
                 return
