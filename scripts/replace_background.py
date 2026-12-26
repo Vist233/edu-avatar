@@ -80,7 +80,9 @@ def replace_video_background_rvm(
     import torch
 
     use_device = device if (device == "cuda" and torch.cuda.is_available()) else "cpu"
-    model = torch.hub.load("PeterL1n/RobustVideoMatting", "mobilenetv3").to(use_device).eval()
+    model = torch.hub.load(
+        "PeterL1n/RobustVideoMatting", "mobilenetv3", trust_repo=True
+    ).to(use_device).eval()
 
     cap = cv2.VideoCapture(str(input_video))
     if not cap.isOpened():
