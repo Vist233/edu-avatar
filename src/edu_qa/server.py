@@ -46,7 +46,55 @@ def build_handler(
             self._send_cors()
             self.end_headers()
 
+        def do_HEAD(self) -> None:  # noqa: N802
+            if self.path.startswith("/videos/"):
+                name = Path(self.path[len("/videos/"):]).name
+                vid = REPO_ROOT / "artifacts" / "qa_pack" / "videos" / name
+                if vid.is_file():
+                    self.send_response(200)
+                    self._send_cors()
+                    self.send_header("Content-Type", "video/mp4")
+                    self.send_header("Content-Length", str(vid.stat().st_size))
+                    self.end_headers()
+                    return
+                self.send_response(404)
+                self.end_headers()
+                return
+            self.send_response(404)
+            self.end_headers()
+
         def do_GET(self) -> None:  # noqa: N802
+            if self.path.startswith("/assets/"):
+                name = Path(self.path[len("/assets/"):]).name
+                asset = REPO_ROOT / "assets" / name
+                if asset.is_file():
+                    ctype = "image/png" if asset.suffix == ".png" else "application/octet-stream"
+                    body = asset.read_bytes()
+                    self.send_response(200)
+                    self._send_cors()
+                    self.send_header("Content-Type", ctype)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                self._send_json(404, {"error": "asset_not_found"})
+                return
+
+            if self.path.startswith("/videos/"):
+                name = Path(self.path[len("/videos/"):]).name
+                vid = REPO_ROOT / "artifacts" / "qa_pack" / "videos" / name
+                if vid.is_file():
+                    body = vid.read_bytes()
+                    self.send_response(200)
+                    self._send_cors()
+                    self.send_header("Content-Type", "video/mp4")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                self._send_json(404, {"error": "video_not_found"})
+                return
+
             if self.path in ("/", "/index.html"):
                 if web_path.is_file():
                     body = web_path.read_bytes()

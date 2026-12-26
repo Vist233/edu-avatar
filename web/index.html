@@ -3,18 +3,18 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>edu-avatar · 实时面试数字人问答与反馈台</title>
+  <title>edu-avatar · AI 视频面试数字人</title>
   <style>
     :root {
-      --bg: #0b1020;
-      --panel: #131a2e;
-      --panel-2: #1a2340;
-      --border: #283559;
-      --text: #e8eefc;
-      --muted: #93a3c8;
-      --accent: #5b8cff;
-      --accent-2: #3dd6a5;
-      --warn: #ffb84d;
+      --bg: #0c0f17;
+      --panel: #141926;
+      --panel-2: #1c2333;
+      --border: #263047;
+      --text: #edf1f8;
+      --muted: #8c98b3;
+      --accent: #3b82f6;
+      --ok: #22c55e;
+      --danger: #ef4444;
     }
     * { box-sizing: border-box; }
     body {
@@ -25,36 +25,33 @@
       line-height: 1.55;
     }
     header {
-      padding: 16px 24px;
+      padding: 14px 24px;
       border-bottom: 1px solid var(--border);
       display: flex;
       align-items: center;
       justify-content: space-between;
       flex-wrap: wrap;
-      gap: 12px;
-      background: rgba(19, 26, 46, 0.9);
-      position: sticky;
-      top: 0;
-      z-index: 10;
+      gap: 10px;
+      background: #101420;
     }
-    header h1 { font-size: 18px; margin: 0; letter-spacing: 0.3px; }
-    .status-bar { display: flex; gap: 10px; font-size: 12px; color: var(--muted); flex-wrap: wrap; }
+    header h1 { font-size: 16px; margin: 0; font-weight: 600; }
+    .status-bar { display: flex; gap: 8px; font-size: 12px; color: var(--muted); flex-wrap: wrap; }
     .pill {
-      padding: 4px 10px;
+      padding: 3px 10px;
       border-radius: 999px;
       background: var(--panel-2);
       border: 1px solid var(--border);
     }
-    .pill.ok { border-color: rgba(61, 214, 165, 0.5); color: var(--accent-2); }
+    .pill.ok { border-color: rgba(34, 197, 94, 0.45); color: #86efac; }
     main {
-      max-width: 1240px;
+      max-width: 1280px;
       margin: 0 auto;
       padding: 20px;
       display: grid;
-      grid-template-columns: 360px 1fr;
+      grid-template-columns: 440px 1fr;
       gap: 20px;
     }
-    @media (max-width: 920px) {
+    @media (max-width: 960px) {
       main { grid-template-columns: 1fr; }
     }
     .card {
@@ -63,25 +60,60 @@
       border-radius: 14px;
       padding: 16px;
     }
-    .avatar-stage {
-      display: flex;
-      flex-direction: column;
-      align-items: center;
-      gap: 12px;
-    }
-    #avatarCanvas {
-      width: 280px;
-      height: 280px;
-      border-radius: 16px;
-      background: radial-gradient(circle at 50% 35%, #23335d 0%, #0e1529 75%);
+    /* Clean AI Video Interview Stage — Real Human Only, No Subtitles */
+    .video-stage {
+      position: relative;
+      width: 100%;
+      aspect-ratio: 1 / 1;
+      border-radius: 12px;
+      overflow: hidden;
+      background: #090c12;
       border: 1px solid var(--border);
+    }
+    .video-stage img,
+    .video-stage video {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      display: block;
+    }
+    .video-stage.speaking {
+      box-shadow: 0 0 0 2px rgba(59, 130, 246, 0.75);
+    }
+    .live-badge {
+      position: absolute;
+      top: 12px;
+      left: 12px;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: rgba(12, 15, 23, 0.72);
+      backdrop-filter: blur(6px);
+      font-size: 12px;
+      color: #e2e8f0;
+    }
+    .dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--ok);
+    }
+    .dot.speaking {
+      background: var(--accent);
+      animation: pulse 1s infinite;
+    }
+    @keyframes pulse {
+      0%, 100% { opacity: 1; transform: scale(1); }
+      50% { opacity: 0.45; transform: scale(1.25); }
     }
     .controls-row {
       display: flex;
       gap: 8px;
       flex-wrap: wrap;
-      width: 100%;
       align-items: center;
+      margin-top: 12px;
     }
     select, input, textarea, button {
       font: inherit;
@@ -91,29 +123,17 @@
       border-radius: 10px;
       padding: 9px 12px;
     }
-    textarea { width: 100%; resize: vertical; min-height: 82px; }
-    button {
-      cursor: pointer;
-      transition: transform 0.08s ease, background 0.15s ease;
-    }
-    button:hover { background: #233056; }
-    button.primary {
-      background: var(--accent);
-      border-color: var(--accent);
-      color: #fff;
-      font-weight: 600;
-    }
-    button.primary:hover { background: #487af5; }
-    button.danger {
-      background: #4b1f2d;
-      border-color: #8f354f;
-      color: #ffd3df;
-    }
+    textarea { width: 100%; resize: vertical; min-height: 84px; }
+    button { cursor: pointer; }
+    button:hover { background: #263149; }
+    button.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+    button.primary:hover { background: #2563eb; }
+    button.danger { background: #3f1820; border-color: #7f1d1d; color: #fecaca; }
     .tabs { display: flex; gap: 8px; margin-bottom: 14px; }
     .tab { flex: 1; text-align: center; font-weight: 600; }
     .tab.active { background: var(--accent); border-color: var(--accent); color: #fff; }
     .q-list {
-      max-height: 240px;
+      max-height: 220px;
       overflow-y: auto;
       display: flex;
       flex-direction: column;
@@ -124,75 +144,68 @@
       text-align: left;
       padding: 8px 10px;
       font-size: 13px;
-      background: #10172a;
+      background: #101522;
       border: 1px solid var(--border);
       border-radius: 8px;
     }
     .q-item:hover { border-color: var(--accent); }
-    .q-tag {
-      font-size: 11px;
-      color: var(--accent-2);
-      margin-right: 6px;
-    }
+    .q-tag { font-size: 11px; color: #93c5fd; margin-right: 6px; }
     .answer-box {
       margin-top: 14px;
       padding: 14px;
       border-radius: 12px;
-      background: #0f1629;
+      background: #0f1420;
       border: 1px solid var(--border);
       min-height: 120px;
       white-space: pre-wrap;
     }
-    .meta-row {
-      margin-top: 10px;
-      display: flex;
-      gap: 8px;
-      flex-wrap: wrap;
-      font-size: 12px;
-      color: var(--muted);
-    }
-    .points {
-      margin-top: 10px;
-      padding-left: 18px;
-      font-size: 13px;
-      color: #c8d6f5;
-    }
+    .meta-row { margin-top: 10px; display: flex; gap: 8px; flex-wrap: wrap; font-size: 12px; color: var(--muted); }
+    .points { margin-top: 10px; padding-left: 18px; font-size: 13px; color: #cbd5e1; }
     audio { width: 100%; margin-top: 10px; }
     .hidden { display: none; }
   </style>
 </head>
 <body>
   <header>
-    <h1>edu-avatar · 大厂面试数字人问答与反馈台</h1>
-    <div class="status-bar" id="statusBar">
-      <span class="pill" id="healthPill">连接检测中...</span>
+    <h1>AI 视频面试官 · edu-avatar</h1>
+    <div class="status-bar">
+      <span class="pill" id="healthPill">连接中...</span>
       <span class="pill" id="ttsPill">TTS: 检测中</span>
       <span class="pill" id="budgetPill">DeepSeek 兜底预算: $0 / $1.00</span>
     </div>
   </header>
 
   <main>
-    <section class="card avatar-stage">
-      <canvas id="avatarCanvas" width="280" height="280"></canvas>
+    <section class="card">
+      <div class="video-stage" id="videoStage">
+        <img id="interviewerImg" src="/assets/interviewer.png" alt="AI 面试官真人画面" />
+        <video id="interviewerVideo" class="hidden" playsinline></video>
+        <div class="live-badge">
+          <span class="dot" id="stateDot"></span>
+          <span id="stateText">AI 面试官在线 · 待机中</span>
+        </div>
+      </div>
+
       <div class="controls-row" style="justify-content:center;">
-        <button id="stopAudioBtn" class="danger">打断 / 停止播报</button>
+        <button id="stopBtn" class="danger">打断 / 停止</button>
         <button id="micBtn">语音提问</button>
       </div>
       <audio id="audioPlayer" controls></audio>
-      <div style="width:100%; margin-top:6px;">
-        <div style="font-size:13px; color:var(--muted); margin-bottom:4px;">高频大厂面试题（点击即填）</div>
+
+      <div style="margin-top:12px;">
+        <div style="font-size:13px; color:var(--muted);">大厂高频面试题（点击填入）</div>
         <div class="q-list" id="questionList"></div>
       </div>
     </section>
 
     <section class="card">
       <div class="tabs">
-        <button class="tab active" id="tabAsk">面试标准答疑（可调长度）</button>
+        <button class="tab active" id="tabAsk">AI 面试官标准答疑（可调长度）</button>
         <button class="tab" id="tabFeedback">模拟回答与评分反馈</button>
       </div>
 
       <div id="panelAsk">
-        <div class="controls-row" style="margin-bottom:10px;">
+        <div class="controls-row" style="margin-top:0; margin-bottom:10px;">
           <label style="font-size:13px; color:var(--muted);">回答长度：</label>
           <select id="lengthSelect">
             <option value="short">简短（~30秒 / 100字）</option>
@@ -203,13 +216,13 @@
             <input type="checkbox" id="followUpCheck" /> 附带面试官追问
           </label>
           <label style="font-size:13px; color:var(--muted); display:flex; align-items:center; gap:4px;">
-            <input type="checkbox" id="autoSpeakCheck" checked /> 自动语音播报
+            <input type="checkbox" id="autoSpeakCheck" checked /> 自动语音/口型播报
           </label>
         </div>
 
-        <textarea id="questionInput" placeholder="输入或点击左侧大厂面试题，例如：Agent 和普通 ChatBot、Prompt Chain 的本质区别是什么？"></textarea>
-        <div class="controls-row" style="margin-top:10px;">
-          <button class="primary" id="askBtn">生成标准回答并播报</button>
+        <textarea id="questionInput" placeholder="输入或点击左侧大厂面试题..."></textarea>
+        <div class="controls-row">
+          <button class="primary" id="askBtn">发送提问</button>
           <button id="speakAgainBtn">重播当前回答</button>
         </div>
 
@@ -219,15 +232,15 @@
       </div>
 
       <div id="panelFeedback" class="hidden">
-        <div class="controls-row" style="margin-bottom:10px;">
+        <div class="controls-row" style="margin-top:0; margin-bottom:10px;">
           <label style="font-size:13px; color:var(--muted);">选择面试题目：</label>
           <select id="fbQuestionSelect" style="flex:1;"></select>
         </div>
-        <textarea id="learnerAnswerInput" placeholder="输入你的口头回答，系统将按大厂考察要点打分并给出语音反馈..."></textarea>
-        <div class="controls-row" style="margin-top:10px;">
-          <button class="primary" id="feedbackBtn">提交回答并获取反馈</button>
+        <textarea id="learnerAnswerInput" placeholder="输入你的口头回答，获取大厂考察要点打分与语音反馈..."></textarea>
+        <div class="controls-row">
+          <button class="primary" id="feedbackBtn">提交回答并点评</button>
         </div>
-        <div class="answer-box" id="feedbackBox">提交回答后显示评分、覆盖要点、遗漏点与改进建议...</div>
+        <div class="answer-box" id="feedbackBox">提交回答后显示得分、覆盖要点与改进建议...</div>
       </div>
     </section>
   </main>
@@ -235,113 +248,54 @@
   <script>
     const apiBase = window.location.origin;
     const audioPlayer = document.getElementById("audioPlayer");
-    const canvas = document.getElementById("avatarCanvas");
-    const ctx = canvas.getContext("2d");
-
-    let audioCtx = null;
-    let analyser = null;
-    let dataArray = null;
-    let mouthOpen = 0.08;
-    let isSpeaking = false;
-    let blinkTimer = 0;
+    const videoEl = document.getElementById("interviewerVideo");
+    const imgEl = document.getElementById("interviewerImg");
+    const stageEl = document.getElementById("videoStage");
+    const dotEl = document.getElementById("stateDot");
+    const stateTextEl = document.getElementById("stateText");
     let lastAnswerText = "";
-    let questionsCache = [];
 
-    function drawAvatar() {
-      ctx.clearRect(0, 0, canvas.width, canvas.height);
-      const cx = 140, cy = 135;
-
-      // Subtle speaking aura
-      if (isSpeaking) {
-        ctx.beginPath();
-        ctx.arc(cx, cy, 96 + mouthOpen * 18, 0, Math.PI * 2);
-        ctx.fillStyle = `rgba(91, 140, 255, ${0.12 + mouthOpen * 0.2})`;
-        ctx.fill();
-      }
-
-      // Shoulders
-      ctx.beginPath();
-      ctx.ellipse(cx, 265, 88, 52, 0, Math.PI, Math.PI * 2);
-      ctx.fillStyle = "#2b3d6e";
-      ctx.fill();
-
-      // Head
-      ctx.beginPath();
-      ctx.ellipse(cx, cy, 66, 78, 0, 0, Math.PI * 2);
-      ctx.fillStyle = "#f4d2b8";
-      ctx.fill();
-
-      // Hair
-      ctx.beginPath();
-      ctx.arc(cx, cy - 16, 68, Math.PI * 1.05, Math.PI * 1.95);
-      ctx.fillStyle = "#1f2740";
-      ctx.fill();
-
-      // Eyes with occasional blink
-      blinkTimer = (blinkTimer + 1) % 210;
-      const eyeH = blinkTimer > 202 ? 1.5 : 7;
-      ctx.fillStyle = "#1c2438";
-      ctx.beginPath();
-      ctx.ellipse(cx - 24, cy - 10, 7, eyeH, 0, 0, Math.PI * 2);
-      ctx.ellipse(cx + 24, cy - 10, 7, eyeH, 0, 0, Math.PI * 2);
-      ctx.fill();
-
-      // Mouth driven by live audio amplitude
-      const h = Math.max(4, Math.min(28, 4 + mouthOpen * 34));
-      ctx.beginPath();
-      ctx.ellipse(cx, cy + 32, 18, h * 0.5, 0, 0, Math.PI * 2);
-      ctx.fillStyle = "#8a2d3c";
-      ctx.fill();
-
-      // Label
-      ctx.fillStyle = "#93a3c8";
-      ctx.font = "12px sans-serif";
-      ctx.textAlign = "center";
-      ctx.fillText(isSpeaking ? "正在播报（实时口型驱动）" : "待机中（支持随时打断）", cx, 266);
-
-      if (analyser && isSpeaking) {
-        analyser.getByteTimeDomainData(dataArray);
-        let sum = 0;
-        for (let i = 0; i < dataArray.length; i++) {
-          const v = (dataArray[i] - 128) / 128;
-          sum += v * v;
-        }
-        const rms = Math.sqrt(sum / dataArray.length);
-        mouthOpen = mouthOpen * 0.65 + Math.min(1, rms * 5.2) * 0.35;
-      } else {
-        mouthOpen = mouthOpen * 0.8 + 0.05 * 0.2;
-      }
-      requestAnimationFrame(drawAvatar);
-    }
-    drawAvatar();
-
-    function setupAudioAnalyser() {
-      if (!audioCtx) {
-        audioCtx = new (window.AudioContext || window.webkitAudioContext)();
-        const src = audioCtx.createMediaElementSource(audioPlayer);
-        analyser = audioCtx.createAnalyser();
-        analyser.fftSize = 256;
-        dataArray = new Uint8Array(analyser.frequencyBinCount);
-        src.connect(analyser);
-        analyser.connect(audioCtx.destination);
-      }
-      if (audioCtx.state === "suspended") audioCtx.resume();
+    function setSpeakingUI(active, label) {
+      stageEl.classList.toggle("speaking", active);
+      dotEl.classList.toggle("speaking", active);
+      stateTextEl.textContent = label || (active ? "AI 面试官正在回答..." : "AI 面试官在线 · 待机中");
     }
 
-    audioPlayer.addEventListener("play", () => { setupAudioAnalyser(); isSpeaking = true; });
-    audioPlayer.addEventListener("pause", () => { isSpeaking = false; });
-    audioPlayer.addEventListener("ended", () => { isSpeaking = false; });
-
-    function stopSpeaking() {
+    function stopAllPlayback() {
       audioPlayer.pause();
       audioPlayer.currentTime = 0;
-      isSpeaking = false;
+      videoEl.pause();
+      videoEl.currentTime = 0;
+      videoEl.classList.add("hidden");
+      imgEl.classList.remove("hidden");
+      setSpeakingUI(false);
     }
-    document.getElementById("stopAudioBtn").onclick = stopSpeaking;
 
-    async function speakText(text) {
+    audioPlayer.addEventListener("play", () => setSpeakingUI(true));
+    audioPlayer.addEventListener("pause", () => setSpeakingUI(false));
+    audioPlayer.addEventListener("ended", () => setSpeakingUI(false));
+    videoEl.addEventListener("play", () => setSpeakingUI(true, "AI 面试官正在口型同步回答..."));
+    videoEl.addEventListener("ended", () => stopAllPlayback());
+    document.getElementById("stopBtn").onclick = stopAllPlayback;
+
+    async function playLipSyncOrAudio(itemId, length, text) {
+      stopAllPlayback();
+      // If a pre-rendered real-human MuseTalk MP4 exists for this item, play it directly
+      if (itemId) {
+        const videoUrl = `${apiBase}/videos/${itemId}_${length}.mp4`;
+        try {
+          const head = await fetch(videoUrl, { method: "HEAD" });
+          if (head.ok) {
+            imgEl.classList.add("hidden");
+            videoEl.classList.remove("hidden");
+            videoEl.src = videoUrl;
+            await videoEl.play();
+            return;
+          }
+        } catch (_) {}
+      }
+      // Otherwise synthesize live audio via tiny-zh-tts
       if (!text) return;
-      stopSpeaking();
       const resp = await fetch(`${apiBase}/v1/tts`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -364,18 +318,17 @@
         if (h.tts_available) tp.classList.add("ok");
         document.getElementById("budgetPill").textContent =
           `DeepSeek 兜底预算: $${h.deepseek_spent_usd.toFixed(4)} / $${h.deepseek_budget_usd.toFixed(2)}`;
-      } catch (e) {
+      } catch (_) {
         document.getElementById("healthPill").textContent = "后端未连接";
       }
 
       try {
         const qData = await (await fetch(`${apiBase}/v1/questions`)).json();
-        questionsCache = qData.questions || [];
         const listEl = document.getElementById("questionList");
         const selEl = document.getElementById("fbQuestionSelect");
         listEl.innerHTML = "";
         selEl.innerHTML = "";
-        questionsCache.forEach((q) => {
+        (qData.questions || []).forEach((q) => {
           const btn = document.createElement("button");
           btn.className = "q-item";
           btn.innerHTML = `<span class="q-tag">${q.topic}</span>${q.question}`;
@@ -397,11 +350,11 @@
     document.getElementById("askBtn").onclick = async () => {
       const q = document.getElementById("questionInput").value.trim();
       if (!q) return;
-      stopSpeaking();
+      stopAllPlayback();
       const box = document.getElementById("answerBox");
       const metaRow = document.getElementById("metaRow");
       const pointsList = document.getElementById("pointsList");
-      box.textContent = "正在生成标准回答...";
+      box.textContent = "正在组织标准面试回答...";
       metaRow.innerHTML = "";
       pointsList.innerHTML = "";
 
@@ -430,10 +383,10 @@
       lastAnswerText = answer;
       box.textContent = answer;
       metaRow.innerHTML = `
-        <span class="pill ok">来源: ${meta.provider || "offline"} (${meta.model || "-"})</span>
+        <span class="pill ok">引擎: ${meta.provider || "offline"} (${meta.model || "-"})</span>
         <span class="pill">档位: ${meta.length || length} · ${answer.length} 字</span>
         <span class="pill">耗时: ${elapsed}s</span>
-        <span class="pill">估算花费: $${(meta.estimated_cost_usd || 0).toFixed(5)}</span>
+        <span class="pill">花费: $${(meta.estimated_cost_usd || 0).toFixed(5)}</span>
       `;
       (meta.key_points || []).forEach((pt) => {
         const li = document.createElement("li");
@@ -442,18 +395,18 @@
       });
       loadHealthAndQuestions();
       if (document.getElementById("autoSpeakCheck").checked) {
-        await speakText(answer);
+        await playLipSyncOrAudio(meta.item_id, meta.length || length, answer);
       }
     };
 
-    document.getElementById("speakAgainBtn").onclick = () => speakText(lastAnswerText);
+    document.getElementById("speakAgainBtn").onclick = () => playLipSyncOrAudio(null, "medium", lastAnswerText);
 
     document.getElementById("feedbackBtn").onclick = async () => {
       const itemId = document.getElementById("fbQuestionSelect").value;
       const learnerAnswer = document.getElementById("learnerAnswerInput").value.trim();
       if (!itemId || !learnerAnswer) return;
       const fbBox = document.getElementById("feedbackBox");
-      fbBox.textContent = "正在按面试考察要点评估...";
+      fbBox.textContent = "正在按大厂面试标准评估...";
       const resp = await fetch(`${apiBase}/v1/feedback`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -462,33 +415,32 @@
       const fb = await resp.json();
       fbBox.textContent =
         `要点覆盖得分：${Math.round((fb.score || 0) * 100)} 分（引擎：${fb.provider}）\n\n` +
-        `语音点评：${fb.feedback_text}\n\n` +
+        `面试官点评：${fb.feedback_text}\n\n` +
         `已覆盖：${(fb.covered_points || []).join("；") || "无"}\n` +
         `待补充：${(fb.missing_points || []).join("；") || "无"}`;
       if (document.getElementById("autoSpeakCheck").checked && fb.feedback_text) {
-        await speakText(fb.feedback_text);
+        await playLipSyncOrAudio(null, "medium", fb.feedback_text);
       }
     };
 
-    // Browser Web Speech API for quick voice input
     document.getElementById("micBtn").onclick = () => {
-      stopSpeaking();
+      stopAllPlayback();
       const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
       if (!SR) {
-        alert("当前浏览器不支持原生语音识别，请使用 Chrome/Edge 或直接输入文字。");
+        alert("请使用 Chrome/Edge 开启语音识别，或直接输入文字提问。");
         return;
       }
       const rec = new SR();
       rec.lang = "zh-CN";
+      setSpeakingUI(true, "正在倾听你的提问...");
       rec.onresult = (e) => {
-        const text = e.results[0][0].transcript;
-        document.getElementById("questionInput").value = text;
+        document.getElementById("questionInput").value = e.results[0][0].transcript;
         document.getElementById("askBtn").click();
       };
+      rec.onerror = () => setSpeakingUI(false);
       rec.start();
     };
 
-    // Tabs
     const tabAsk = document.getElementById("tabAsk");
     const tabFeedback = document.getElementById("tabFeedback");
     const panelAsk = document.getElementById("panelAsk");
