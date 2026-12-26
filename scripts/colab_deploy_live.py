@@ -114,7 +114,7 @@ def main() -> None:
     try:
         with urllib.request.urlopen("http://127.0.0.1:8095/health", timeout=2) as r:
             h = json.loads(r.read().decode())
-            if h.get("status") == "ok" and h.get("lipsync_real") is True and h.get("precomposited_bg") is True:
+            if h.get("status") == "ok" and h.get("lipsync_real") is True and h.get("frame_size") == "384x512":
                 worker_health = h
                 print("[deploy] Reusing warmed GPU worker:", json.dumps(worker_health), flush=True)
     except Exception:

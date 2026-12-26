@@ -100,7 +100,14 @@ def _detect_video_encoder() -> list[str]:
             return ["-c:v", "h264_nvenc", "-preset", "p1", "-tune", "ll", "-b:v", "1800k"]
     except Exception:
         pass
-    return ["-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-crf", "24", "-threads", "0"]
+    return [
+        "-c:v", "libx264",
+        "-preset", "ultrafast",
+        "-tune", "zerolatency",
+        "-crf", "26",
+        "-x264-params", "sync-lookahead=0:rc-lookahead=0:bframes=0",
+        "-threads", "0",
+    ]
 
 
 def encode_frames_with_wav(
@@ -543,6 +550,7 @@ def main() -> None:
     parser.add_argument("--wav2lip-dir", default="", help="Path to Wav2Lip repo for real GPU lip-sync")
     parser.add_argument("--wav2lip-checkpoint", default="", help="Path to wav2lip_gan.pth")
     parser.add_argument("--max-idle-frames", type=int, default=150, help="Cap idle frames for fast startup (default 6s @ 25fps)")
+    parser.add_argument("--max-dim", type=int, default=512, help="Resize longer frame edge to <= max-dim for fast realtime encoding (0 to keep original)")
     parser.add_argument("--no-rvm", action="store_true", help="Disable RVM background matting precomputation")
     args = parser.parse_args()
 
@@ -552,6 +560,14 @@ def main() -> None:
         ok, fr = cap.read()
         if not ok:
             break
+        if args.max_dim > 0:
+            fh, fw = fr.shape[:2]
+            longest = max(fh, fw)
+            if longest > args.max_dim:
+                scale = args.max_dim / float(longest)
+                nw = max(2, int(round(fw * scale)) // 2 * 2)
+                nh = max(2, int(round(fh * scale)) // 2 * 2)
+                fr = cv2.resize(fr, (nw, nh), interpolation=cv2.INTER_AREA)
         frames.append(fr)
         if args.max_idle_frames > 0 and len(frames) >= args.max_idle_frames:
             break
@@ -621,6 +637,7 @@ def main() -> None:
             "lipsync_real": lipsync_engine is not None,
             "video_encoder": encoder_args[1],
             "precomposited_bg": True,
+            "frame_size": f"{frames[0].shape[1]}x{frames[0].shape[0]}",
         }
 
     def _render(wav_bytes: bytes) -> tuple[bytes, dict]:
