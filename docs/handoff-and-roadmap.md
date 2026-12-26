@@ -20,9 +20,14 @@
 4. **Step 3 已验收实测（`web/index.html` + `scripts/e2e_browser_verify.py`）**：
    - 重构为沉浸式深色 AI 视频面试间（居中纯净真人视频、无底部字幕框、底部毛玻璃控制条 + 语音波形环 + 分段式 30s/60s/120s 胶囊、右侧可折叠抽屉）；
    - Playwright 实测桌面端（1440×900）与移动端（390×844）**0 控制台报错、0 HTTP 失败、无横向溢出**，修复 12 项冷审发现（含 DOM XSS、CSS URL 注入、音频队列竞态、TTS 并发锁）。
-5. **Step 4 已落地与真实边界（`scripts/realtime_gpu_worker.py` + `artifacts/step4_verify/`）**：
-   - **已实测**：Colab Tesla T4 上验证 `PreCachedRVMCompositor`（343 帧 RVM-MobileNetV3 一次性预计算 `16.8 s`；在线换真实背景热切换 **`14.6 ms`**；`passthrough_rvm_only` 分块合成+编码热态 **`26.4–26.8 FPS` / `1.87–1.90 s`**，冷启动首包 `3.45 s`；抽帧 [step4_frame.jpg](../artifacts/step4_verify/step4_frame.jpg) 视觉复核发丝边缘与真实办公室虚化背景清晰无糊嘴）；
-   - **未覆盖项（如实标注）**：`realtime_gpu_worker.py` 独立运行时为 `passthrough_rvm_only`（响应头显式返回 `X-LipSync-Real: false`，按输入 WAV 真实时长驱动帧数不截断）；`OpenAvatarChat` 双向 WebRTC 实时推流、实时 GPU 口型推理插件挂载及 `LivePortrait` 单图 GPU 驱动仍需在常驻单卡 GPU 节点完成联调。
+5. **Step 4 已落地并实测完整实时面试演示（`scripts/realtime_gpu_worker.py` + `scripts/record_interview_demo.py` + `artifacts/final_demo/`）**：
+   - **真实 GPU 口型引擎**：`Wav2Lip-GAN FP16`（预缓存 248 帧人脸框 + 启动/换背景一次性预合成 RVM 办公室底片，运行时 0ms 背景合成 + 全链路 mel/CUDA/x264 Warmup）；网页端 `web/index.html` 已接通流式分句视频队列（连接 GPU Worker 时逐句 `/v1/render_lipsync` 无缝排队播放，支持随时打断与上传新背景热同步；无 GPU 时自动走 577ms 极速语音模式）。
+   - **Colab T4 完整大厂 AI 面试实测实录（`artifacts/final_demo/demo_report.json`）**：
+     - **Q1（MCP vs Function Calling，27.24s 完整回答）**：LLM 首句 `737.6 ms` + 首句真口型视频渲染 `1,478.4 ms`（`43.3 FPS`）→ 首句视频起播 **`2.28 s`**；4 句平均渲染 **`64.6 FPS`**（峰值 `92.1 FPS`），音画漂移 `0.122 s`，输出 [q1_mcp_live_answer.mp4](../artifacts/final_demo/q1_mcp_live_answer.mp4)；
+     - **Q2（KV Cache & PagedAttention，22.68s 完整回答）**：LLM 首句 `829.2 ms` + 首句渲染 `1,583.9 ms`（`37.9 FPS`）→ 首句视频起播 **`2.56 s`**；3 句平均渲染 **`76.0 FPS`**（峰值 `112.3 FPS`），音画漂移 `0.173 s`，输出 [q2_kvcache_live_answer.mp4](../artifacts/final_demo/q2_kvcache_live_answer.mp4)；
+     - **面试官 Rubric 点评视频**：7 句自动分句流式渲染，平均 **`63.2 FPS`**，输出 [q1_feedback_live.mp4](../artifacts/final_demo/q1_feedback_live.mp4)；
+     - 3 张抽帧（`q1_mcp_frame_start.jpg`、`q1_mcp_frame_mid.jpg`、`q2_kvcache_frame_mid.jpg`）视觉复核嘴型张合自然、无糊脸接缝、办公室浅景深背景稳定；Colab `edu-live-app` 已 `colab stop` 释放（0 活跃会话）。
+   - **未覆盖项（如实标注）**：本机/常驻单卡上的 `OpenAvatarChat` 双向 WebRTC 推流与 `LivePortrait` 单图驱动保留为可选扩展（项目默认单机 `./start.sh` 直接看用户本机硬件运行，`--share` 仅作可选公网暴露）。
 
 ---
 

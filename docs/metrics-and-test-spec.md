@@ -54,4 +54,4 @@
 | **打断中止响应（Barge-in）** | 仅手动停止 | **`0.06 ms`** 中止流（二次追问首块 `497.9 ms`） | `<= 300 ms` | **PASS** | `artifacts/sla_bench_step2.json` |
 | **问答命中率 / DeepSeek 花费** | 离线 10/10 | **在线 `3/3`（100%）**，实耗 **`$0.001174`**（预算上限 `$1.00`） | `>= 90%` / `<= $1.00` | **PASS** | `artifacts/sla_bench_step2.json` |
 | **沉浸式视频面试间 UI** | 表单后台风格 | 1440×900 & 390×844 **0 控制台错误、0 HTTP 失败、0 横向溢出**；5/5 功能 `PROVED` | 全链路可用 | **PASS** | `.agents/skills/verify-edu-avatar` |
-| **T4 预缓存 RVM 热换背景** | 每帧现抠 `88.7 FPS` | 一次性预计算 `16.8 s`（343 帧），在线换背景 **`14.6 ms`**；热态分块合成+编码 **`26.4–26.8 FPS`（`1.87–1.90 s`）**（冷启动首包 `3.45 s`；`passthrough_rvm_only`，非动态口型推理） | 实时换背景 + 分块编码 | **PARTIAL**（动态口型推理与 WebRTC 推流待常驻单卡联调） | `artifacts/step4_verify/step4_gpu_bench.json`、`step4_frame.jpg` |
+| **T4 真实口型 + 预合成 RVM 分句流** | 整段阻塞 `46.38 s`（未预热+整段 MP4 隧道） | **`Wav2Lip-GAN FP16`** + 0ms 预合成 RVM 办公室背景：首句视频起播 **`2.28–2.56 s`**（LLM `0.74–0.83 s` + GPU 渲染 `1.48–1.58 s`），整段平均 **`64.6–76.0 FPS`**（峰值 `112.3 FPS`），音画漂移 `0.12–0.17 s` | `>= 25 FPS` 实时口型 + 无卡顿衔接 | **PASS**（已实录 2 题完整回答 + 1 段 Rubric 点评并视觉核验） | `artifacts/final_demo/demo_report.json`、`q1_mcp_live_answer.mp4`、`q2_kvcache_live_answer.mp4` |
