@@ -1367,7 +1367,13 @@
           `已覆盖：${(fb.covered_points || []).join("；") || "无"}\n` +
           `待补充：${(fb.missing_points || []).join("；") || "无"}`;
         if (fb.feedback_text) {
-          enqueueSentenceSpeech(fb.feedback_text, epoch);
+          const fbSentences = fb.feedback_text
+            .split(/(?<=[。！？!?；;])/)
+            .map((s) => s.trim())
+            .filter(Boolean);
+          for (const s of (fbSentences.length ? fbSentences : [fb.feedback_text])) {
+            enqueueSentenceSpeech(s, epoch);
+          }
         }
       } catch (err) {
         if (err && err.name === "AbortError") return;

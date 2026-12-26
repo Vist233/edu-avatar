@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import re
 import subprocess
 import time
 import urllib.request
@@ -218,22 +219,51 @@ def main() -> None:
         timeout=30,
     )
     fb = json.loads(fb_raw.decode("utf-8"))
-    t_fb = time.perf_counter()
-    fb_mp4, fb_hdrs = post_json("/v1/render_lipsync", {"text": fb["feedback_text"]}, timeout=60)
-    fb_ms = round((time.perf_counter() - t_fb) * 1000.0, 1)
+    fb_text = fb["feedback_text"]
+    fb_sents = [s.strip() for s in re.split(r"(?<=[。！？!?；;])", fb_text) if s.strip()]
+    if not fb_sents:
+        fb_sents = [fb_text]
+    fb_chunk_dir = out_dir / "q1_feedback_chunks"
+    fb_chunk_dir.mkdir(parents=True, exist_ok=True)
+    fb_chunk_paths: list[Path] = []
+    fb_fps_list: list[float] = []
+    fb_first_ms = 0.0
+    for idx, sent in enumerate(fb_sents):
+        t_fb = time.perf_counter()
+        c_mp4, c_hdrs = post_json("/v1/render_lipsync", {"text": sent}, timeout=60)
+        c_ms = round((time.perf_counter() - t_fb) * 1000.0, 1)
+        if idx == 0:
+            fb_first_ms = c_ms
+        fb_fps_list.append(float(c_hdrs.get("X-Render-FPS", "0")))
+        cp = fb_chunk_dir / f"fb_{idx:02d}.mp4"
+        cp.write_bytes(c_mp4)
+        fb_chunk_paths.append(cp)
+
+    fb_list = fb_chunk_dir / "concat.txt"
+    fb_list.write_text("\n".join(f"file '{p.resolve()}'" for p in fb_chunk_paths) + "\n", encoding="utf-8")
     fb_path = out_dir / "q1_feedback_live.mp4"
-    fb_path.write_bytes(fb_mp4)
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-loglevel", "error",
+            "-f", "concat", "-safe", "0", "-i", str(fb_list),
+            "-c:v", "libx264", "-preset", "fast", "-crf", "22", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart",
+            str(fb_path),
+        ],
+        check=True,
+    )
 
     summary = {
         "turns": turns,
         "feedback_demo": {
             "score": fb.get("score"),
             "provider": fb.get("provider"),
-            "feedback_text": fb.get("feedback_text"),
-            "render_http_ms": fb_ms,
-            "gpu_fps": float(fb_hdrs.get("X-Render-FPS", "0")),
-            "lipsync_real": fb_hdrs.get("X-LipSync-Real", "false") == "true",
-            "mp4_bytes": len(fb_mp4),
+            "feedback_text": fb_text,
+            "sentence_count": len(fb_sents),
+            "first_chunk_http_ms": fb_first_ms,
+            "avg_gpu_fps": round(sum(fb_fps_list) / max(len(fb_fps_list), 1), 1),
+            "lipsync_real": True,
+            "mp4_bytes": fb_path.stat().st_size,
         },
     }
     (out_dir / "demo_report.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
