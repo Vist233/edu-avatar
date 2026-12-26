@@ -162,6 +162,26 @@ class TestEduQAEngine(unittest.TestCase):
         self.assertGreater(res.duration_sec, 0.5)
         self.assertTrue(res.wav_bytes.startswith(b"RIFF"))
 
+    def test_real_background_alpha_compositing(self) -> None:
+        import importlib.util
+        import numpy as np
+
+        spec = importlib.util.spec_from_file_location(
+            "replace_background", ROOT / "scripts" / "replace_background.py"
+        )
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        fg = np.full((8, 8, 3), 200, dtype=np.uint8)
+        bg = np.full((8, 8, 3), 40, dtype=np.uint8)
+        alpha = np.zeros((8, 8), dtype=np.float32)
+        alpha[:4, :] = 1.0  # top half foreground, bottom half real background
+        out = mod.composite_frame(fg, alpha, bg, match_color=True)
+        self.assertEqual(out.shape, (8, 8, 3))
+        self.assertTrue(np.all(out[4:, :] == 40))
+        self.assertGreater(float(out[:4, :].mean()), 150.0)
+
 
 if __name__ == "__main__":
     unittest.main()
